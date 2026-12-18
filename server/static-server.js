@@ -10,7 +10,7 @@ const { createMediaLibraryStore } = require('./media-library');
 const { createPasswordGate } = require('./password-auth');
 const frameworkPackage = require('../package.json');
 const { normalizeBasePath, publicPath, publicDocument } = require('./public-path');
-const { createPwaManifest, createServiceWorkerSource } = require('./pwa');
+const { createPwaManifest, createSiteServiceWorkerSource } = require('./pwa');
 const basePath = normalizeBasePath(process.env.WASM_GAME_BASE_PATH);
 
 const siteRoot = path.resolve(process.env.WASM_GAME_SITE_ROOT || '/opt/game-site');
@@ -24,13 +24,14 @@ if (media && !/^[a-f0-9]{32}$/.test(media)) {
 }
 const setupToken = String(process.env.WASM_SETUP_TOKEN || '');
 const manifestPath = path.resolve(process.env.WASM_GAME_DATA_MANIFEST || path.join(siteRoot, 'wasm-game-data.json'));
-const canonicalDocument = fs.existsSync(path.join(siteRoot, 'wasm-game.json'));
+const configPath = path.join(siteRoot, 'wasm-game.json');
+const canonicalDocument = fs.existsSync(configPath);
+// Keep fail-fast startup validation. Installed app metadata and icons must
+// also follow a replaced manifest without waiting for a server restart.
+if (canonicalDocument) JSON.parse(fs.readFileSync(configPath, 'utf8'));
 
-let gameConfig = null;
-try {
-  gameConfig = JSON.parse(fs.readFileSync(path.join(siteRoot, 'wasm-game.json'), 'utf8'));
-} catch (error) {
-  if (error.code !== 'ENOENT') throw error;
+async function gameConfig() {
+  return canonicalDocument ? JSON.parse(await fsp.readFile(configPath, 'utf8')) : null;
 }
 
 let stores = new Map();
@@ -68,7 +69,7 @@ function selectedStore(url) {
   return { key: requested || null, store: stores.get(requested) || null };
 }
 
-function selectedGameConfig(url) {
+function selectedGameConfig(url, gameConfig) {
   if (!gameConfig) return null;
   if (!gameConfig.variants || typeof gameConfig.variants !== 'object') return gameConfig;
   const keys = Object.keys(gameConfig.variants);
@@ -80,15 +81,12 @@ function selectedGameConfig(url) {
   return merged;
 }
 
-function pwaManifest(url) {
+async function pwaManifest(url) {
+  const config = await gameConfig();
   return createPwaManifest({
-    selected: selectedGameConfig(url) || {}, locked: variant !== 'suite' || !gameConfig?.variants,
+    selected: selectedGameConfig(url, config) || {}, locked: variant !== 'suite' || !config?.variants,
     media, url, basePath
   });
-}
-
-function serviceWorkerSource() {
-  return createServiceWorkerSource({ version: frameworkPackage.version, basePath });
 }
 
 const mime = new Map(Object.entries({
@@ -292,14 +290,16 @@ const server = http.createServer(async (request, response) => {
       return request.method === 'HEAD' ? response.end() : response.end(body);
     }
     if (url.pathname === '/app.webmanifest' && (request.method === 'GET' || request.method === 'HEAD')) {
-      const body = Buffer.from(JSON.stringify(pwaManifest(url)));
+      const body = Buffer.from(JSON.stringify(await pwaManifest(url)));
       response.writeHead(200, commonHeaders({
         'Content-Type': 'application/manifest+json', 'Content-Length': body.length, 'Cache-Control': 'no-cache'
       }));
       return request.method === 'HEAD' ? response.end() : response.end(body);
     }
     if (url.pathname === '/service-worker.js' && (request.method === 'GET' || request.method === 'HEAD')) {
-      const body = Buffer.from(serviceWorkerSource());
+      const body = Buffer.from(await createSiteServiceWorkerSource({
+        version: frameworkPackage.version, siteRoot, shellRoot, basePath, variant, media
+      }));
       response.writeHead(200, commonHeaders({
         'Content-Type': 'text/javascript; charset=utf-8', 'Content-Length': body.length,
         'Cache-Control': 'no-cache', 'Service-Worker-Allowed': basePath
@@ -307,7 +307,7 @@ const server = http.createServer(async (request, response) => {
       return request.method === 'HEAD' ? response.end() : response.end(body);
     }
     if (url.pathname === '/favicon.ico' && (request.method === 'GET' || request.method === 'HEAD')) {
-      const icon = selectedGameConfig(url)?.icon;
+      const icon = selectedGameConfig(url, await gameConfig())?.icon;
       if (icon && String(icon).startsWith('/') && icon !== '/favicon.ico') {
         response.writeHead(302, commonHeaders({ Location: publicPath(icon, basePath), 'Cache-Control': 'no-cache' }));
         return response.end();

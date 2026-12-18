@@ -310,21 +310,44 @@
       });
     }
 
+    // A launch URL supplies temporary field values. Play still publishes the
+    // whole effective selection to the adapter, but only user edits belong in
+    // the player's saved settings. Keep the last snapshot for submit without
+    // a change event and for retries when storage is temporarily unavailable.
+    const overrides = { ...(config.overrides || {}) };
+    const temporary = Object.keys(overrides).length > 0;
+    let previous;
+
     function save() {
       const current = values();
-      try { localStorage.setItem(storageKey, JSON.stringify(current)); } catch (_) {}
+      try {
+        if (!temporary) {
+          localStorage.setItem(storageKey, JSON.stringify(current));
+        } else {
+          const edits = Object.keys(current).filter(name => current[name] !== previous[name]);
+          if (edits.length) {
+            const stored = readStored();
+            for (const name of edits) stored[name] = current[name];
+            localStorage.setItem(storageKey, JSON.stringify(stored));
+            for (const name of edits) delete overrides[name];
+            previous = current;
+          }
+        }
+      } catch (_) {}
       config.onChange?.(current);
       return current;
     }
 
+    function readStored() {
+      const legacyKey = config.legacyNamespace && `wasm-game-preferences:${String(config.legacyNamespace).replace(/[^a-z0-9._-]/gi, '-')}`;
+      const stored = JSON.parse(localStorage.getItem(storageKey) || (legacyKey && localStorage.getItem(legacyKey)) || '{}');
+      return stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {};
+    }
+
     function load() {
       let stored = {};
-      try {
-        const legacyKey = config.legacyNamespace && `wasm-game-preferences:${String(config.legacyNamespace).replace(/[^a-z0-9._-]/gi, '-')}`;
-        stored = JSON.parse(localStorage.getItem(storageKey) || (legacyKey && localStorage.getItem(legacyKey)) || '{}') || {};
-      } catch (_) {}
-      if (typeof stored !== 'object' || Array.isArray(stored)) stored = {};
-      const merged = { ...(config.defaults || {}), ...stored, ...(config.overrides || {}) };
+      try { stored = readStored(); } catch (_) {}
+      const merged = { ...(config.defaults || {}), ...stored, ...overrides };
       for (const name of ['qualityProfile', 'targetFps']) {
         const choices = fields[name]?.options;
         if (choices?.length && !Array.from(choices).some(option => option.value === String(merged[name]))) {
@@ -351,7 +374,8 @@
         }
         fields.controller.value = selectedController;
       }
-      return values();
+      previous = values();
+      return previous;
     }
 
     for (const field of Object.values(fields).filter(Boolean)) field.addEventListener('change', save);
@@ -367,8 +391,9 @@
     return Math.sign(input) * ((magnitude - threshold) / (1 - threshold));
   }
 
-  function controllerDeviceKey(gamepad) {
-    const identity = `${String(gamepad?.id || '')}\u0000${String(gamepad?.mapping || '')}`;
+  function controllerDeviceKey(gamepad, slot = 1) {
+    const identity = `${String(gamepad?.id || '')}\u0000${String(gamepad?.mapping || '')}` +
+      (slot === 1 ? '' : `\u0000${slot}`);
     let hash = 2166136261;
     for (let index = 0; index < identity.length; index += 1) {
       hash ^= identity.charCodeAt(index);
@@ -377,20 +402,27 @@
     return `device:${hash.toString(16).padStart(8, '0')}`;
   }
 
-  function snapshotGamepad(gamepad) {
+  function controllerButtonValue(button) {
+    const value = typeof button === 'number' ? button : button?.value ?? (button?.pressed ? 1 : 0);
+    return Math.max(0, Math.min(1, Number(value) || 0));
+  }
+
+  function snapshotGamepad(gamepad, slot) {
     if (!gamepad) return null;
+    const id = String(gamepad.id || `Controller ${Number(gamepad.index) + 1}`);
     return Object.freeze({
       index: Number(gamepad.index),
-      key: controllerDeviceKey(gamepad),
-      id: String(gamepad.id || `Controller ${Number(gamepad.index) + 1}`),
+      key: controllerDeviceKey(gamepad, slot),
+      slot, id,
+      label: slot === 1 ? id : `${id} (${slot})`,
       mapping: String(gamepad.mapping || ''),
       connected: gamepad.connected !== false,
       timestamp: Number(gamepad.timestamp) || 0,
       axes: Object.freeze(Array.from(gamepad.axes || [], value => Math.max(-1, Math.min(1, Number(value) || 0)))),
       buttons: Object.freeze(Array.from(gamepad.buttons || [], button => Object.freeze({
-        pressed: Boolean(button?.pressed),
-        touched: Boolean(button?.touched),
-        value: Math.max(0, Math.min(1, Number(button?.value) || 0))
+        pressed: typeof button === 'number' ? button >= 0.5 : Boolean(button?.pressed),
+        touched: typeof button === 'number' ? button > 0 : Boolean(button?.touched),
+        value: controllerButtonValue(button)
       })))
     });
   }
@@ -399,9 +431,10 @@
     const config = options || {};
     const moveDeadzone = Number(config.moveDeadzone ?? config.deadzone ?? 0.18);
     const lookDeadzone = Number(config.lookDeadzone ?? config.deadzone ?? 0.14);
-    const sensitivity = Math.max(0.01, Math.min(10, Number(config.lookSensitivity) || 1));
+    const scale = Number(config.lookSensitivity ?? 1);
+    const sensitivity = Number.isFinite(scale) ? Math.max(0.01, Math.min(10, scale)) : 1;
     const axis = index => Number(gamepad?.axes?.[index]) || 0;
-    const button = index => gamepad?.buttons?.[index] || Object.freeze({ pressed: false, touched: false, value: 0 });
+    const button = index => controllerButtonValue(gamepad?.buttons?.[index]);
     const moveX = controllerDeadzone(axis(0), moveDeadzone);
     const moveY = controllerDeadzone(axis(1), moveDeadzone);
     const lookX = controllerDeadzone(axis(2), lookDeadzone) * sensitivity;
@@ -411,22 +444,22 @@
       moveY,
       lookX,
       lookY,
-      forward: Math.max(0, -moveY, button(12).value),
-      backward: Math.max(0, moveY, button(13).value),
-      left: Math.max(0, -moveX, button(14).value),
-      right: Math.max(0, moveX, button(15).value),
-      jump: button(0).value,
-      crouch: button(1).value,
-      reload: button(2).value,
-      weapon: button(3).value,
-      previousWeapon: button(4).value,
-      nextWeapon: button(5).value,
-      altAttack: button(6).value,
-      attack: button(7).value,
-      scoreboard: button(8).value,
-      menu: button(9).value,
-      sprint: button(10).value,
-      melee: button(11).value
+      forward: Math.max(0, -moveY, button(12)),
+      backward: Math.max(0, moveY, button(13)),
+      left: Math.max(0, -moveX, button(14)),
+      right: Math.max(0, moveX, button(15)),
+      jump: button(0),
+      crouch: button(1),
+      reload: button(2),
+      weapon: button(3),
+      previousWeapon: button(4),
+      nextWeapon: button(5),
+      altAttack: button(6),
+      attack: button(7),
+      scoreboard: button(8),
+      menu: button(9),
+      sprint: button(10),
+      melee: button(11)
     });
   }
 
@@ -436,41 +469,76 @@
     if (!mode) throw new Error('Controller mode must be disabled, wasdMouse, or custom.');
     const navigatorTarget = config.navigatorTarget || globalThis.navigator;
     const eventTarget = config.eventTarget || globalThis.window;
+    const documentTarget = config.documentTarget || eventTarget?.document || globalThis.document;
     const requestFrame = config.requestAnimationFrame || globalThis.requestAnimationFrame;
     const cancelFrame = config.cancelAnimationFrame || globalThis.cancelAnimationFrame;
     let selection = String(config.selection || config.defaultSelection || (mode === CONTROLLER_MODES.DISABLED ? 'disabled' : 'auto'));
     let controllers = Object.freeze([]);
     let activeIndex = null;
-    let lastActiveIndex = null;
-    let frame = 0;
+    let supported = typeof navigatorTarget?.getGamepads === 'function';
+    let focused = false;
+    let frame = null;
     let running = false;
     let signature = '';
-    let lastFrameAt = 0;
+    let lastFrameAt = null;
 
     function availableGamepads() {
-      if (typeof navigatorTarget?.getGamepads !== 'function') return [];
-      return Array.from(navigatorTarget.getGamepads() || []).filter(gamepad => gamepad && gamepad.connected !== false);
-    }
-
-    function hasActivity(gamepad) {
-      return Array.from(gamepad?.axes || []).some(value => Math.abs(Number(value) || 0) > 0.2) ||
-        Array.from(gamepad?.buttons || []).some(button => Boolean(button?.pressed) || Number(button?.value) > 0.2);
-    }
-
-    function selectedGamepad(gamepads) {
-      if (selection === 'disabled' || mode === CONTROLLER_MODES.DISABLED) return null;
-      if (selection.startsWith('device:')) {
-        return gamepads.find(gamepad => controllerDeviceKey(gamepad) === selection) || null;
+      supported = typeof navigatorTarget?.getGamepads === 'function';
+      if (mode === CONTROLLER_MODES.DISABLED || !supported) return [];
+      try {
+        // An embedding page can expose the API but disallow its use.
+        const pads = navigatorTarget.getGamepads();
+        return Array.from(pads || []).filter(gamepad => gamepad && gamepad.connected !== false);
+      } catch (_) {
+        supported = false;
+        return [];
       }
-      for (const gamepad of gamepads) if (hasActivity(gamepad)) lastActiveIndex = Number(gamepad.index);
-      return gamepads.find(gamepad => Number(gamepad.index) === lastActiveIndex) ||
-        gamepads.slice().sort((left, right) => (Number(right.timestamp) || 0) - (Number(left.timestamp) || 0))[0] || null;
+    }
+
+    function snapshots(gamepads) {
+      if (!gamepads.length && !controllers.length) return controllers;
+      // Browsers expose no serial number. Retain each same-model device's
+      // ordinal while connected, even if a lower browser index disappears.
+      const retained = gamepads.map(pad => controllers.find(old =>
+        old.index === pad.index && old.key === controllerDeviceKey(pad, old.slot)));
+      const used = new Set(retained.filter(Boolean).map(pad => pad.key));
+      return Object.freeze(gamepads.map((pad, index) => {
+        let slot = retained[index]?.slot;
+        if (!slot) {
+          slot = 1;
+          while (used.has(controllerDeviceKey(pad, slot))) slot++;
+        }
+        const snapshot = snapshotGamepad(pad, slot);
+        used.add(snapshot.key);
+        return snapshot;
+      }));
+    }
+
+    function hasActivity(pad, previous) {
+      return pad.axes.some((value, i) => Math.abs(value) > 0.2 && Math.abs(previous?.axes[i] ?? 0) <= 0.2) ||
+        pad.buttons.some((button, i) => (button.pressed && !previous?.buttons[i]?.pressed) ||
+          (button.value > 0.2 && (previous?.buttons[i]?.value ?? 0) <= 0.2));
+    }
+
+    function selectedGamepad(gamepads, current) {
+      if (!running || !focused || documentTarget?.hidden || selection === 'disabled') return null;
+      if (selection.startsWith('device:')) {
+        return gamepads.find(gamepad => gamepad.key === selection) || null;
+      }
+      if (gamepads.length <= 1) return gamepads[0] || null;
+      // A newly pressed button must win over a held stick, regardless of
+      // device enumeration order. Keep the same device during idle frames.
+      const recent = gamepads.slice().sort((left, right) => right.timestamp - left.timestamp);
+      const active = gamepads.find(pad => pad.index === current?.index && pad.key === current.key);
+      return recent.find(pad => hasActivity(pad, controllers.find(old => old.key === pad.key && old.index === pad.index))) ||
+        (active && hasActivity(active) ? active : null) || recent.find(pad => hasActivity(pad)) ||
+        active || recent[0] || null;
     }
 
     function state() {
       return Object.freeze({
         mode,
-        supported: typeof navigatorTarget?.getGamepads === 'function',
+        supported,
         selection,
         activeIndex,
         connected: controllers.length > 0,
@@ -478,35 +546,53 @@
       });
     }
 
-    function publishConnections(gamepads) {
-      const nextControllers = Object.freeze(gamepads.map(snapshotGamepad));
-      const nextSignature = nextControllers.map(gamepad => `${gamepad.index}:${gamepad.key}`).join('|');
-      controllers = nextControllers;
-      if (nextSignature !== signature) {
-        signature = nextSignature;
-        config.onChange?.(state());
-        if (typeof globalThis.CustomEvent === 'function') {
-          eventTarget?.dispatchEvent?.(new CustomEvent('wasm-game-framework-controller-change', { detail: state() }));
-        }
+    function publishChange() {
+      const detail = state();
+      config.onChange?.(detail);
+      if (typeof globalThis.CustomEvent === 'function') {
+        eventTarget?.dispatchEvent?.(new CustomEvent('wasm-game-framework-controller-change', { detail }));
       }
     }
 
-    function poll(frameTimestamp) {
-      frame = 0;
-      if (!running) return;
-      const timestamp = Number(frameTimestamp) || Number(config.now?.()) || Number(globalThis.performance?.now?.()) || Date.now();
-      const deltaMs = lastFrameAt ? Math.max(0, Math.min(250, timestamp - lastFrameAt)) : 0;
-      lastFrameAt = timestamp;
-      const gamepads = availableGamepads();
-      publishConnections(gamepads);
-      const selected = selectedGamepad(gamepads);
-      const nextActiveIndex = selected ? Number(selected.index) : null;
-      if (activeIndex !== nextActiveIndex) {
-        activeIndex = nextActiveIndex;
-        config.onChange?.(state());
+    function release() {
+      lastFrameAt = null;
+      if (activeIndex === null) return;
+      activeIndex = null;
+      publishChange();
+    }
+
+    function refresh() {
+      const current = controllers.find(pad => pad.index === activeIndex);
+      const next = snapshots(availableGamepads());
+      const selected = selectedGamepad(next, current);
+      const nextSignature = `${supported}:${selection}:` + next.map(pad => `${pad.index}:${pad.key}`).join('|');
+      const changed = nextSignature !== signature;
+      signature = nextSignature;
+      controllers = next;
+      // Native adapters release held actions on a null index. Deliver this
+      // even when auto-detect immediately selects another connected device.
+      if (current && (current.index !== selected?.index || current.key !== selected?.key)) {
+        release();
+        if (!selected || !running) return state();
       }
-      if (selected && selection !== 'disabled') {
-        const gamepad = snapshotGamepad(selected);
+      if (changed || activeIndex !== (selected?.index ?? null)) {
+        activeIndex = selected?.index ?? null;
+        publishChange();
+      }
+      return state();
+    }
+
+    function poll(frameTimestamp) {
+      frame = null;
+      if (!running) return;
+      if (focused && !documentTarget?.hidden) {
+        if (supported) refresh();
+      } else release();
+      const gamepad = controllers.find(pad => pad.index === activeIndex);
+      if (gamepad) {
+        const timestamp = frameTimestamp ?? config.now?.() ?? globalThis.performance?.now?.() ?? Date.now();
+        const deltaMs = lastFrameAt === null ? 0 : Math.max(0, Math.min(250, timestamp - lastFrameAt));
+        lastFrameAt = timestamp;
         const detail = Object.freeze({
           mode,
           selection,
@@ -522,13 +608,22 @@
           eventTarget?.dispatchEvent?.(new CustomEvent('wasm-game-framework-controller-frame', { detail }));
         }
       }
-      if (typeof requestFrame === 'function') frame = requestFrame(poll);
+      if (running && typeof requestFrame === 'function') frame = requestFrame(poll);
     }
 
-    function refresh() {
-      const gamepads = availableGamepads();
-      publishConnections(gamepads);
-      return state();
+    function blur() {
+      focused = false;
+      release();
+    }
+
+    function focus() {
+      focused = true;
+      refresh();
+    }
+
+    function visibilityChanged() {
+      if (documentTarget.hidden) release();
+      else refresh();
     }
 
     function select(value) {
@@ -537,17 +632,19 @@
         throw new Error(`Unknown controller selection: ${next}`);
       }
       selection = next;
-      refresh();
-      config.onChange?.(state());
-      return state();
+      return refresh();
     }
 
     function start() {
       if (running || mode === CONTROLLER_MODES.DISABLED) return false;
       running = true;
-      lastFrameAt = 0;
+      focused = documentTarget?.hasFocus?.() !== false;
+      supported = typeof navigatorTarget?.getGamepads === 'function';
       eventTarget?.addEventListener?.('gamepadconnected', refresh);
       eventTarget?.addEventListener?.('gamepaddisconnected', refresh);
+      eventTarget?.addEventListener?.('blur', blur);
+      eventTarget?.addEventListener?.('focus', focus);
+      documentTarget?.addEventListener?.('visibilitychange', visibilityChanged);
       poll();
       return true;
     }
@@ -555,30 +652,44 @@
     function stop() {
       if (!running) return;
       running = false;
-      lastFrameAt = 0;
       eventTarget?.removeEventListener?.('gamepadconnected', refresh);
       eventTarget?.removeEventListener?.('gamepaddisconnected', refresh);
-      if (frame && typeof cancelFrame === 'function') cancelFrame(frame);
-      frame = 0;
+      eventTarget?.removeEventListener?.('blur', blur);
+      eventTarget?.removeEventListener?.('focus', focus);
+      documentTarget?.removeEventListener?.('visibilitychange', visibilityChanged);
+      if (frame !== null && typeof cancelFrame === 'function') cancelFrame(frame);
+      frame = null;
+      release();
     }
 
     async function rumble(effect) {
+      if (!running || activeIndex === null) return false;
+      const current = controllers.find(pad => pad.index === activeIndex);
       const gamepad = availableGamepads().find(value => Number(value.index) === activeIndex);
+      if (!gamepad || !current || controllerDeviceKey(gamepad, current.slot) !== current.key) {
+        refresh();
+        return false;
+      }
       const actuator = gamepad?.vibrationActuator || gamepad?.hapticActuators?.[0];
       if (!actuator) return false;
       const request = effect || {};
-      if (typeof actuator.playEffect === 'function') {
-        await actuator.playEffect('dual-rumble', {
-          duration: Math.max(0, Number(request.duration) || 120),
-          startDelay: Math.max(0, Number(request.startDelay) || 0),
-          weakMagnitude: Math.max(0, Math.min(1, Number(request.weakMagnitude ?? request.magnitude) || 0)),
-          strongMagnitude: Math.max(0, Math.min(1, Number(request.strongMagnitude ?? request.magnitude) || 0))
-        });
-        return true;
-      }
-      if (typeof actuator.pulse === 'function') {
-        await actuator.pulse(Math.max(0, Math.min(1, Number(request.magnitude) || 0)), Math.max(0, Number(request.duration) || 120));
-        return true;
+      try {
+        if (typeof actuator.playEffect === 'function') {
+          const result = await actuator.playEffect('dual-rumble', {
+            duration: Math.max(0, Number(request.duration) || 120),
+            startDelay: Math.max(0, Number(request.startDelay) || 0),
+            weakMagnitude: Math.max(0, Math.min(1, Number(request.weakMagnitude ?? request.magnitude) || 0)),
+            strongMagnitude: Math.max(0, Math.min(1, Number(request.strongMagnitude ?? request.magnitude) || 0))
+          });
+          return result !== 'preempted';
+        }
+        if (typeof actuator.pulse === 'function') {
+          const result = await actuator.pulse(Math.max(0, Math.min(1, Number(request.magnitude) || 0)), Math.max(0, Number(request.duration) || 120));
+          return result !== false;
+        }
+      } catch (_) {
+        // Disconnects or unsupported effects can reject after dispatch.
+        return false;
       }
       return false;
     }
@@ -602,47 +713,97 @@
     let index = Math.max(0, Math.min(profiles.length - 1, Number(config.initialIndex) || 0));
     let targetFps = positive(config.targetFps, 60);
     let enabled = Boolean(config.enabled);
-    let frame = 0;
-    let last = 0;
+    let frame = null;
+    let last = null;
     let samples = [];
     let lastChange = 0;
     const sampleCount = Math.max(30, Number(config.sampleCount) || 120);
     const cooldown = Math.max(1000, Number(config.cooldown) || 5000);
+    const native = typeof config.getFrameCount === 'function';
+    let baseline = null;
+    let healthyWindows = 0;
 
     function apply(reason) {
       config.apply?.(profiles[index], Object.freeze({ index, reason, targetFps }));
     }
-    function tick(now) {
-      if (last && now > last) samples.push(1000 / (now - last));
-      last = now;
-      if (samples.length >= sampleCount) {
-        const sorted = samples.slice().sort((a, b) => a - b);
-        const fps = sorted[Math.floor(sorted.length * 0.25)];
-        samples = [];
-        config.onSample?.({ fps, targetFps, profile: profiles[index], index });
-        if (enabled && now - lastChange >= cooldown) {
-          if (fps < targetFps * 0.88 && index < profiles.length - 1) {
-            index += 1;
-            lastChange = now;
-            apply('performance');
-          } else if (fps > targetFps * 1.08 && index > 0) {
-            index -= 1;
-            lastChange = now;
-            apply('headroom');
-          }
-        }
+    function resetSamples() {
+      last = null;
+      baseline = null;
+      healthyWindows = 0;
+      samples = [];
+    }
+    function measure(now) {
+      if (typeof document !== 'undefined' && document.hidden) {
+        resetSamples();
+        return;
       }
+      if (last !== null && (now < last || now - last > 1000)) resetSamples();
+      const previous = last;
+      last = now;
+      if (native) {
+        // Count completed engine frames, including batches between browser paints.
+        // Rebase when a new level or a restarted engine resets its counter.
+        // Costly counters can align reads to this exact animation timestamp.
+        const count = config.getFrameCount(now);
+        if (!Number.isSafeInteger(count) || count < 0) {
+          healthyWindows = 0;
+          baseline = null;
+          return;
+        }
+        if (!baseline || count < baseline.count) {
+          healthyWindows = 0;
+          baseline = { count, now };
+          return;
+        }
+        const elapsed = now - baseline.now;
+        if (elapsed < Math.max(500, 1000 * sampleCount / targetFps)) return;
+        const fps = (count - baseline.count) * 1000 / elapsed;
+        baseline = { count, now };
+        return fps;
+      }
+      if (previous !== null && now > previous) samples.push(1000 / (now - previous));
+      if (samples.length < sampleCount) return;
+      samples.sort((a, b) => a - b);
+      const fps = samples[Math.floor(samples.length * 0.25)];
+      samples = [];
+      return fps;
+    }
+    function tick(now) {
+      // Callbacks can stop or restart the controller during a sample.
       frame = requestAnimationFrame(tick);
+      const fps = measure(now);
+      if (fps === undefined) return;
+      config.onSample?.({ fps, targetFps, profile: profiles[index], index });
+      if (frame === null || !enabled) return;
+      // A frame cap prevents the usual above-target headroom signal. Probe
+      // one higher level after sustained on-target native delivery.
+      if (native) healthyWindows = fps >= targetFps * 0.98 ? healthyWindows + 1 : 0;
+      if (now - lastChange < cooldown) return;
+      if (fps < targetFps * 0.88 && index < profiles.length - 1) {
+        index += 1;
+        lastChange = now;
+        apply('performance');
+      } else if ((fps > targetFps * 1.08 || healthyWindows >= 3) && index > 0) {
+        healthyWindows = 0;
+        index -= 1;
+        lastChange = now;
+        apply('headroom');
+      }
     }
     return Object.freeze({
-      start() { if (!frame) { last = 0; frame = requestAnimationFrame(tick); } },
-      stop() { if (frame) cancelAnimationFrame(frame); frame = 0; samples = []; },
-      setEnabled(value) { enabled = Boolean(value); },
-      setTargetFps(value) { targetFps = positive(value, targetFps); },
+      start() { if (frame === null) frame = requestAnimationFrame(tick); },
+      stop() { if (frame !== null) cancelAnimationFrame(frame); frame = null; resetSamples(); },
+      setEnabled(value) { enabled = Boolean(value); healthyWindows = 0; },
+      setTargetFps(value) {
+        const next = positive(value, targetFps);
+        if (next !== targetFps) resetSamples();
+        targetFps = next;
+      },
       setProfile(next) {
         const nextIndex = typeof next === 'number' ? next : profiles.indexOf(next);
         if (nextIndex < 0 || nextIndex >= profiles.length) throw new Error(`Unknown quality profile: ${next}`);
         index = nextIndex;
+        resetSamples();
         apply('manual');
       },
       state() { return Object.freeze({ enabled, targetFps, profile: profiles[index], index }); }
@@ -704,7 +865,9 @@
     let initialized = false;
     let supported = null;
     let dirty = false;
+    let writeRevision = 0;
     let destroyed = false;
+    let discarded = false;
     let listenersAttached = false;
     let saveTimer = 0;
     let intervalTimer = 0;
@@ -723,6 +886,9 @@
 
     function sync(populate) {
       const operation = syncTail.then(() => new Promise((resolve, reject) => {
+        // Discard can cancel queued copies. IDBFS has no cancellation or
+        // rollback API for a syncfs operation that has already started.
+        if (discarded) return resolve();
         FS.syncfs(Boolean(populate), error => error ? reject(error) : resolve());
       }));
       syncTail = operation.catch(() => undefined);
@@ -741,14 +907,18 @@
         clearTimeout(saveTimer);
         saveTimer = 0;
       }
+      const revision = writeRevision;
       try {
         await sync(false);
-        dirty = false;
+        if (discarded) return false;
+        // A later native write may have missed this IDBFS snapshot.
+        if (revision === writeRevision) dirty = false;
         lastSavedAt = Date.now();
         lastError = null;
         publish();
         return true;
       } catch (error) {
+        if (discarded) return false;
         reportError(error);
         throw error;
       }
@@ -764,6 +934,7 @@
 
     function markDirty() {
       if (destroyed) return false;
+      writeRevision += 1;
       dirty = true;
       publish();
       requestSave();
@@ -798,6 +969,7 @@
     }
 
     async function initialize() {
+      if (destroyed) return false;
       if (initialized) return supported === true;
       if (initializePromise) return initializePromise;
       initializePromise = (async () => {
@@ -810,10 +982,20 @@
         }
         ensureFsDirectory(FS, root);
         try { FS.mount(idbfs, {}, root); } catch (error) {
-          if (!/mounted|busy/i.test(String(error && error.message))) throw error;
+          // A failed populate leaves the filesystem mounted. Optimized
+          // Emscripten builds can report EBUSY (10) without any message.
+          // Confirm the original IDBFS at this exact root before retrying.
+          const legacyBusy = /mounted|busy/i.test(String(error?.message));
+          if (!legacyBusy && error?.errno !== 10) throw error;
+          if (typeof FS.lookupPath === 'function') {
+            let existing;
+            try { existing = FS.lookupPath(root, { follow_mount: false })?.node?.mounted; } catch (_) {}
+            if (existing?.type !== idbfs || existing.mountpoint !== root) throw error;
+          } else if (!legacyBusy) throw error;
         }
         try {
           await sync(true);
+          if (destroyed) return false;
           initialized = true;
           supported = true;
           lastError = null;
@@ -824,6 +1006,7 @@
           }
           return true;
         } catch (error) {
+          if (discarded) return false;
           initialized = false;
           supported = true;
           reportError(error);
@@ -835,22 +1018,34 @@
 
     async function reload() {
       if (!initialized || supported !== true || destroyed) return false;
+      const revision = writeRevision;
       await sync(true);
-      dirty = false;
+      if (discarded) return false;
+      if (revision === writeRevision) dirty = false;
       publish();
       return true;
     }
 
-    async function destroy() {
-      if (destroyed) return;
-      if (initialized && supported === true) await save().catch(() => undefined);
+    function detach() {
       destroyed = true;
       detachLifecycle();
       if (saveTimer) clearTimeout(saveTimer);
       saveTimer = 0;
     }
 
-    return Object.freeze({ namespace, root, initialize, markDirty, save, reload, destroy, status: snapshot });
+    function discard() {
+      discarded = true;
+      detach();
+    }
+
+    async function destroy() {
+      if (destroyed) return;
+      const flush = initialized && supported === true ? save() : null;
+      detach();
+      if (flush) await flush.catch(() => undefined);
+    }
+
+    return Object.freeze({ namespace, root, initialize, markDirty, save, reload, discard, destroy, status: snapshot });
   }
 
   function createPersistenceManager(options) {
@@ -858,16 +1053,23 @@
     const namespace = persistenceName(config.namespace);
     const root = persistenceRoot(config.root, `/persistent/${namespace}`);
     const mounts = new Set();
+    const attaching = new Set();
 
     async function attach(FS, overrides) {
       const mount = createPersistentFs({ ...config, ...(overrides || {}), FS, namespace, root: overrides?.root || root });
-      const supported = await mount.initialize();
-      if (!supported && config.allowUnsupported !== true && overrides?.allowUnsupported !== true) {
-        await mount.destroy();
-        throw new Error('This engine build does not expose Emscripten IDBFS save/config persistence.');
+      attaching.add(mount);
+      try {
+        const supported = await mount.initialize();
+        if (!attaching.has(mount)) throw new Error('Persistence mount was destroyed during restore.');
+        if (!supported && config.allowUnsupported !== true && overrides?.allowUnsupported !== true) {
+          await mount.destroy();
+          throw new Error('This engine build does not expose Emscripten IDBFS save/config persistence.');
+        }
+        mounts.add(mount);
+        return mount;
+      } finally {
+        attaching.delete(mount);
       }
-      mounts.add(mount);
-      return mount;
     }
 
     async function save() {
@@ -878,16 +1080,28 @@
       for (const mount of mounts) mount.markDirty();
     }
 
-    async function destroy() {
-      await Promise.all(Array.from(mounts, mount => mount.destroy()));
+    function takeMounts() {
+      // A new engine may retry with the same manager but a different FS.
+      const retiring = [...mounts, ...attaching];
+      attaching.clear();
       mounts.clear();
+      return retiring;
+    }
+
+    function discard() {
+      // Fatal exit: detach before the next pagehide or autosave can flush.
+      for (const mount of takeMounts()) mount.discard();
+    }
+
+    async function destroy() {
+      await Promise.all(takeMounts().map(mount => mount.destroy()));
     }
 
     function status() {
       return Object.freeze({ namespace, root, attached: mounts.size, mounts: Object.freeze(Array.from(mounts, mount => mount.status())) });
     }
 
-    return Object.freeze({ namespace, root, attach, markDirty, save, destroy, status });
+    return Object.freeze({ namespace, root, attach, markDirty, save, discard, destroy, status });
   }
 
   function createDiagnostics(options) {
@@ -957,6 +1171,10 @@
 
   const memoryDataCaches = new Map();
 
+  // The scoped install worker sets this only for a verified installed release.
+  // Owner files already persist in the install, independently of player saves.
+  const installedPackage = false;
+
   function createDataCache(options) {
     const config = options || {};
     const namespace = String(config.namespace || '').trim();
@@ -966,48 +1184,66 @@
     }
 
     const databaseName = `wasm-game-data:${namespace}`;
-    const memory = memoryDataCaches.get(databaseName) || new Map();
+    const indexedDB = config.memoryOnly ? null : globalThis.indexedDB;
+    const memory = (!config.memoryOnly && memoryDataCaches.get(databaseName)) || new Map();
     const inflight = new Map();
-    memoryDataCaches.set(databaseName, memory);
+    if (!config.memoryOnly) memoryDataCaches.set(databaseName, memory);
     let databasePromise;
 
     function openDatabase() {
-      if (!globalThis.indexedDB) return Promise.resolve(null);
+      if (!indexedDB) return Promise.resolve(null);
       if (databasePromise) return databasePromise;
-      databasePromise = new Promise((resolve, reject) => {
-        const request = globalThis.indexedDB.open(databaseName, 1);
+      const invalidate = () => {
+        if (databasePromise === opening) databasePromise = undefined;
+      };
+      const opening = new Promise((resolve, reject) => {
+        const request = indexedDB.open(databaseName, 1);
         request.onupgradeneeded = () => {
           const db = request.result;
           if (!db.objectStoreNames.contains('files')) db.createObjectStore('files', { keyPath: 'key' });
         };
-        request.onsuccess = () => resolve(request.result);
+        request.onsuccess = () => {
+          const db = request.result;
+          // A blocked open may still succeed after the caller has retried.
+          if (databasePromise !== opening) {
+            db.close();
+            return;
+          }
+          db.onclose = invalidate;
+          db.onversionchange = () => {
+            invalidate();
+            db.close();
+          };
+          resolve(db);
+        };
         request.onerror = () => reject(request.error || new Error(`Could not open ${databaseName}.`));
         request.onblocked = () => reject(new Error(`Opening ${databaseName} was blocked by another tab.`));
       });
-      return databasePromise;
+      databasePromise = opening;
+      opening.catch(invalidate);
+      return opening;
     }
 
-    function requestResult(request) {
-      return new Promise((resolve, reject) => {
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error || new Error('IndexedDB request failed.'));
-      });
-    }
-
-    async function transaction(mode, operation) {
-      const db = await openDatabase();
+    async function transaction(mode, operation, retry = true) {
+      const opening = openDatabase();
+      const db = await opening;
       if (!db) return operation(null);
+      let tx;
+      try {
+        tx = db.transaction('files', mode);
+      } catch (error) {
+        // A close can race a queued caller. Never replay an issued write.
+        if (error.name !== 'InvalidStateError') throw error;
+        if (databasePromise === opening) databasePromise = undefined;
+        if (retry) return transaction(mode, operation, false);
+        throw error;
+      }
       return new Promise((resolve, reject) => {
-        const tx = db.transaction('files', mode);
-        const store = tx.objectStore('files');
-        let result;
-        try {
-          result = operation(store);
-        } catch (error) {
-          reject(error);
-          return;
-        }
-        tx.oncomplete = async () => resolve(await result);
+        // Resolve only after commit. Both error paths reject the same promise
+        // because an aborted transaction will never emit complete.
+        const request = operation(tx.objectStore('files'));
+        request.onerror = () => reject(request.error || new Error('IndexedDB request failed.'));
+        tx.oncomplete = () => resolve(request.result);
         tx.onerror = () => reject(tx.error || new Error('IndexedDB transaction failed.'));
         tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction was aborted.'));
       });
@@ -1032,10 +1268,10 @@
     async function get(key) {
       const normalized = normalizedKey(key);
       let record;
-      if (!globalThis.indexedDB) {
+      if (!indexedDB) {
         record = memory.get(normalized);
       } else {
-        record = await transaction('readonly', store => requestResult(store.get(normalized)));
+        record = await transaction('readonly', store => store.get(normalized));
       }
       if (!record) return null;
       if (record.version !== version || !(record.blob instanceof Blob)) {
@@ -1065,10 +1301,10 @@
         storedAt: Date.now(),
         metadata: { ...(metadata || {}) }
       };
-      if (!globalThis.indexedDB) {
+      if (!indexedDB) {
         memory.set(normalized, record);
       } else {
-        await transaction('readwrite', store => requestResult(store.put(record)));
+        await transaction('readwrite', store => store.put(record));
       }
       return Object.freeze({
         key: normalized,
@@ -1082,15 +1318,15 @@
     async function remove(key) {
       const normalized = normalizedKey(key);
       memory.delete(normalized);
-      if (globalThis.indexedDB) {
-        await transaction('readwrite', store => requestResult(store.delete(normalized)));
+      if (indexedDB) {
+        await transaction('readwrite', store => store.delete(normalized));
       }
     }
 
     async function clear() {
       memory.clear();
-      if (globalThis.indexedDB) {
-        await transaction('readwrite', store => requestResult(store.clear()));
+      if (indexedDB) {
+        await transaction('readwrite', store => store.clear());
       }
     }
 
@@ -1110,7 +1346,17 @@
           console.warn(`[WASM data cache] discarded invalid cached ${key}:`, error);
         }
       }
-      if (inflight.has(key)) return inflight.get(key);
+      const existing = inflight.get(key);
+      if (existing) {
+        try {
+          return await existing.pending;
+        } catch (error) {
+          // A cancelled owner must not cancel another caller sharing the same file.
+          checkLoadSignal(request.signal);
+          if (!existing.signal?.aborted) throw error;
+          return getOrLoad(request);
+        }
+      }
       if (typeof request.load !== 'function') throw new Error(`No loader was supplied for ${key}.`);
 
       const pending = (async () => {
@@ -1129,7 +1375,7 @@
           return Object.freeze({ key, file: source, metadata: Object.freeze({}), storedAt: 0, cached: false, blob });
         }
       })();
-      inflight.set(key, pending);
+      inflight.set(key, { pending, signal: request.signal });
       try {
         return await pending;
       } finally {
@@ -1138,6 +1384,7 @@
     }
 
     async function persist() {
+      if (config.memoryOnly) return { persisted: false, estimate: null };
       const storage = globalThis.navigator && globalThis.navigator.storage;
       if (!storage) return { persisted: false, estimate: null };
       const timeoutMs = Number.isFinite(Number(config.durabilityTimeoutMs))
@@ -1620,6 +1867,14 @@
     return file;
   }
 
+  function cancellationReason(signal) {
+    return signal.reason === undefined ? new DOMException('The load was cancelled.', 'AbortError') : signal.reason;
+  }
+
+  function checkLoadSignal(signal) {
+    if (signal?.aborted) throw cancellationReason(signal);
+  }
+
   function createOwnerDataSet(options) {
     const config = options || {};
     const policies = (config.files || []).map((policy, index) => {
@@ -1643,7 +1898,7 @@
     if (!policies.length) throw new Error('An owner-data set needs at least one file policy.');
     const validatorTags = policies.filter(policy => policy.validator).map(policy => `${policy.key}:${dataValidatorCacheTag(policy.validator)}`);
     const cacheVersion = validatorTags.length ? `${String(config.version || '1')}:validators:${validatorTags.join('|')}` : config.version;
-    const cache = config.cache || createDataCache({ namespace: config.namespace, version: cacheVersion });
+    const cache = config.cache || createDataCache({ namespace: config.namespace, version: cacheVersion, memoryOnly: installedPackage });
 
     function indexSources(source) {
       if (!source || typeof source === 'function' || typeof source.getFileHandle === 'function') return source;
@@ -1683,12 +1938,14 @@
 
     async function load(source, loadOptions) {
       const request = loadOptions || {};
+      checkLoadSignal(request.signal);
       const validationOptions = request.validationOptions || config.validationOptions;
       const indexed = indexSources(source);
       const entries = [];
       for (let index = 0; index < policies.length; index += 1) {
         const policy = policies[index];
         const progress = detail => request.onProgress?.({ ...detail, index, total: policies.length });
+        checkLoadSignal(request.signal);
         progress({ phase: 'checking-cache', key: policy.key });
         try {
           const cachedPolicy = policy.validateCached === false ?
@@ -1696,6 +1953,7 @@
             typeof policy.validateCached === 'function' ? { ...policy, validate: policy.validateCached } : policy;
           const entry = await cache.getOrLoad({
             key: policy.cacheKey,
+            signal: request.signal,
             load: () => sourceFile(indexed, policy),
             validate: async file => {
               await validateOwnerFile(file, policy, progress, validationOptions);
@@ -1714,7 +1972,9 @@
           throw error;
         }
       }
+      checkLoadSignal(request.signal);
       if (request.persist !== false) await cache.persist();
+      checkLoadSignal(request.signal);
       return Object.freeze({ cache, policies: Object.freeze(policies.slice()), entries: Object.freeze(entries) });
     }
 
@@ -1809,6 +2069,7 @@
         FS.unlink(path);
       }
       const stream = FS.open(path, 'w');
+      let closing = false;
       try {
         const legacyContents = stream.node && Array.isArray(stream.node.contents) &&
           stream.node.contentMode !== undefined ? new Uint8Array(file.size) : null;
@@ -1823,7 +2084,17 @@
         for (let offset = 0; offset < file.size; offset += chunkBytes) {
           const bytes = new Uint8Array(await file.slice(offset, Math.min(file.size, offset + chunkBytes)).arrayBuffer());
           if (legacyContents) legacyContents.set(bytes, offset);
-          else FS.write(stream, bytes, 0, bytes.length, offset);
+          else {
+            for (let written = 0; written < bytes.length;) {
+              const remaining = bytes.length - written;
+              const count = FS.write(stream, bytes, written, remaining, offset + written);
+              if (count === undefined) break; // Older wrappers return no byte count.
+              if (!Number.isSafeInteger(count) || count <= 0 || count > remaining) {
+                throw new Error(`Could not write owner file ${path} at byte ${offset + written}.`);
+              }
+              written += count;
+            }
+          }
           copied += bytes.length;
           config.onProgress?.({ phase: 'mounting', mode: 'memfs', path, copied, total });
         }
@@ -1833,8 +2104,16 @@
           // read path typed and prevent a later conversion back to an Array.
           stream.node.contentMode = 3;
         }
-      } finally {
+        closing = true;
         FS.close(stream);
+      } catch (error) {
+        // Preallocation gives an incomplete copy the final size. It must
+        // never qualify for reuse when the user retries the launch.
+        if (!closing) try { FS.close(stream); } catch (_) {}
+        try { FS.unlink(path); } catch (_) {
+          try { FS.truncate?.(path, 0); } catch (_) {}
+        }
+        throw error;
       }
       try { FS.chmod(path, 0o444); } catch (_) {}
     }
@@ -1848,6 +2127,8 @@
     const wakeUrl = publicUrl(config.wakeUrl || '/wake');
     const interval = Math.max(100, Number(config.interval) || 500);
     const timeout = Math.max(interval, Number(config.timeout) || 45000);
+    // Some deployments share one server between campaign and multiplayer.
+    const matches = typeof config.matchesStatus === 'function' ? config.matchesStatus : () => true;
     let pending;
 
     async function readStatus() {
@@ -1857,12 +2138,15 @@
     }
 
     async function ensureRunning(metadata) {
-      if (pending) return pending;
+      if (pending) {
+        const current = await pending;
+        return matches(current, metadata) ? current : ensureRunning(metadata);
+      }
       pending = (async () => {
         let status;
         try { status = await readStatus(); } catch (_) { status = null; }
         config.onStatus?.(status || { state: 'unknown' });
-        if (!status || !['running', 'ready'].includes(status.state)) {
+        if (!status || !['running', 'ready'].includes(status.state) || !matches(status, metadata)) {
           const response = await fetch(wakeUrl, {
             method: 'POST',
             credentials: 'same-origin',
@@ -1881,6 +2165,7 @@
           config.onStatus?.(status);
           if (status.state === 'failed') throw new Error(status.error || 'The game server failed to start.');
         }
+        if (!matches(status, metadata)) throw new Error('The game server started with a different configuration.');
         return status;
       })();
       try { return await pending; } finally { pending = null; }
@@ -2117,33 +2402,110 @@
       return value;
     }
 
-    async function downloadMediaFile(entryId, descriptor, request) {
-      const response = await fetch(endpoint(`/media/entries/${entryId}/files/${descriptor.id}`), {
-        cache: 'no-store', credentials: 'same-origin'
-      });
-      if (!response.ok) throw new Error(`Downloading ${descriptor.name} failed with HTTP ${response.status}.`);
-      const total = Number(response.headers.get('content-length')) || descriptor.size;
-      let blob;
-      if (response.body && typeof response.body.getReader === 'function') {
-        const reader = response.body.getReader();
-        const chunks = [];
-        let received = 0;
-        while (true) {
-          const part = await reader.read();
-          if (part.done) break;
-          chunks.push(part.value);
-          received += part.value.byteLength;
-          request.onProgress?.({ phase: 'downloading-media', name: descriptor.name, received, total });
+    // Only file GETs are repeatable. Keep errors from callbacks, validation,
+    // HTTP responses and cancellation outside the transport retry boundary.
+    class InterruptedTransfer extends Error {
+      constructor(cause) {
+        super(cause.message);
+        this.cause = cause;
+      }
+    }
+
+    async function readTransport(operation) {
+      try {
+        return await operation();
+      } catch (error) {
+        if (error?.name !== 'TypeError' && error?.name !== 'NetworkError') throw error;
+        throw new InterruptedTransfer(error);
+      }
+    }
+
+    async function readFileResponse(url, file, progress, request) {
+      const signal = request.signal;
+      const response = await readTransport(() => fetch(url, {
+        cache: 'no-store', credentials: 'same-origin', ...(signal ? { signal } : {})
+      }));
+      if (!response.ok) throw new Error(`Downloading ${file.name} failed with HTTP ${response.status}.`);
+      // Content-Length measures wire bytes, so don't compare compressed responses to a decoded Blob.
+      const encoding = response.headers.get('content-encoding');
+      const length = response.headers.get('content-length');
+      const declared = (!encoding || encoding.toLowerCase() === 'identity') && length != null && /^\d+$/.test(length)
+        ? Number(length) : undefined;
+      const expected = progress.phase === 'downloading-media' ? file.size : declared;
+      const total = expected ?? 0;
+      const complete = blob => {
+        if (Number.isSafeInteger(expected) && blob.size < expected) {
+          const error = new Error(`${file.name} was truncated during download.`);
+          throw new InterruptedTransfer(error);
         }
-        blob = new Blob(chunks, { type: response.headers.get('content-type') || '' });
-      } else blob = await response.blob();
-      if (blob.size !== descriptor.size) throw new Error(`${descriptor.name} was truncated during download.`);
-      return namedMediaBlob(blob, descriptor.name);
+        if (blob.size > expected) throw new Error(`${file.name} exceeded the declared size.`);
+        return blob;
+      };
+      if (typeof response.body?.getReader !== 'function') return complete(await readTransport(() => response.blob()));
+
+      const reader = response.body.getReader();
+      const chunks = [];
+      let received = 0;
+      try {
+        while (true) {
+          checkLoadSignal(signal);
+          const part = await readTransport(() => reader.read());
+          checkLoadSignal(signal);
+          if (part.done) break;
+          received += part.value.byteLength;
+          if (received > expected) throw new Error(`${file.name} exceeded the declared size.`);
+          chunks.push(part.value);
+          request.onProgress?.({ ...progress, received, total });
+        }
+      } catch (error) {
+        // Don't keep a partial body alive after cancellation or a rejected progress update.
+        try { await reader.cancel(error); } catch (_) {}
+        throw error;
+      } finally {
+        reader.releaseLock?.();
+      }
+      return complete(new Blob(chunks, { type: response.headers.get('content-type') || '' }));
+    }
+
+    async function downloadFile(url, file, progress, request, checkBatch) {
+      const delays = [250, 750];
+      const signal = request.signal;
+      for (let attempt = 0; ; attempt++) {
+        checkLoadSignal(signal);
+        checkBatch?.();
+        try {
+          const blob = await readFileResponse(url, file, progress, request);
+          checkLoadSignal(signal);
+          return namedMediaBlob(blob, file.name);
+        } catch (error) {
+          checkLoadSignal(signal);
+          if (!(error instanceof InterruptedTransfer)) throw error;
+          if (attempt >= delays.length) throw error.cause;
+          await new Promise((resolve, reject) => {
+            const cancel = () => {
+              clearTimeout(timer);
+              reject(cancellationReason(signal));
+            };
+            const timer = setTimeout(() => {
+              signal?.removeEventListener('abort', cancel);
+              resolve();
+            }, delays[attempt]);
+            signal?.addEventListener('abort', cancel, { once: true });
+          });
+        }
+      }
+    }
+
+    async function downloadMediaFile(entryId, descriptor, request, checkBatch) {
+      return downloadFile(endpoint(`/media/entries/${entryId}/files/${descriptor.id}`), descriptor,
+        { phase: 'downloading-media', name: descriptor.name }, request, checkBatch);
     }
 
     async function loadMedia(entryId, loadOptions) {
       const request = loadOptions || {};
+      checkLoadSignal(request.signal);
       const library = await mediaStatus();
+      checkLoadSignal(request.signal);
       const selection = mediaSelection(library);
       const hasDirectId = entryId != null && String(entryId).trim() !== '';
       const directId = hasDirectId ? normalizeMediaEntryId(entryId) : '';
@@ -2168,6 +2530,10 @@
         throw error;
       }
       const detail = await mediaDetail(id);
+      checkLoadSignal(request.signal);
+      if (!detail.files.every(file => Number.isSafeInteger(file.size) && file.size >= 0)) {
+        throw new Error('The media entry contains an invalid file size.');
+      }
       if (detail.totalSize > Number(library.limits.maxBrowserCacheBytes)) {
         const error = new Error('The selected media exceeds this deployment’s browser-cache limit.');
         error.code = 'MEDIA_RANDOM_ACCESS_REQUIRED';
@@ -2175,10 +2541,12 @@
         throw error;
       }
       const cache = createDataCache({
+        memoryOnly: installedPackage,
         namespace: library.namespace,
         version: `${detail.cacheVersion}:validator:${dataValidatorCacheTag(detail.validator)}`
       });
       const marker = await cache.get('_selected');
+      checkLoadSignal(request.signal);
       if (!marker || marker.metadata.entryId !== id) {
         await cache.clear();
         await cache.put('_selected', new Blob([]), { entryId: id });
@@ -2187,16 +2555,20 @@
       try {
         let nextIndex = 0;
         let completed = 0;
-        let firstError = null;
+        let failure;
+        const checkBatch = () => {
+          if (failure) throw failure.error;
+        };
         const configuredConcurrency = Number(request.concurrency);
         const concurrency = Math.min(detail.files.length, Math.max(1, Math.min(32,
           Number.isFinite(configuredConcurrency) && configuredConcurrency > 0 ? Math.floor(configuredConcurrency) : 12)));
         const worker = async () => {
-          while (!firstError) {
+          while (!failure) {
             const index = nextIndex++;
             if (index >= detail.files.length) return;
             const descriptor = detail.files[index];
             try {
+              checkLoadSignal(request.signal);
               const validate = file => {
                 if (!(file instanceof Blob) || file.size !== descriptor.size || String(file.name || '') !== descriptor.name) {
                   throw new Error(`Cached media file is invalid: ${descriptor.name}`);
@@ -2204,7 +2576,7 @@
               };
               const entry = await cache.getOrLoad({
                 key: descriptor.id,
-                load: () => downloadMediaFile(id, descriptor, request),
+                load: () => downloadMediaFile(id, descriptor, request, checkBatch),
                 validate,
                 validateCached: validate,
                 metadata: { entryId: id, mediaFileId: descriptor.id, mountName: descriptor.name }
@@ -2216,17 +2588,20 @@
                 index: completed - 1, sourceIndex: index, total: detail.files.length, bytes: descriptor.size
               });
             } catch (error) {
-              firstError ||= error;
+              failure ||= { error };
             }
           }
         };
         await Promise.all(Array.from({ length: concurrency }, worker));
-        if (firstError) throw firstError;
+        checkLoadSignal(request.signal);
+        checkBatch();
         const validation = await runMediaBundleValidator(
           entries.map(entry => entry.file), detail.validator, request.validationOptions
         );
         if (!validation.accepted) throw new Error(validation.error);
+        checkLoadSignal(request.signal);
         await cache.persist();
+        checkLoadSignal(request.signal);
         selectMedia(id, library);
         return Object.freeze({
           entry: detail,
@@ -2236,7 +2611,7 @@
           entries: Object.freeze(entries)
         });
       } catch (error) {
-        await cache.clear();
+        if (!request.signal?.aborted || error !== request.signal.reason) await cache.clear();
         throw error;
       }
     }
@@ -2259,11 +2634,18 @@
       return values.find(entry => wantedNames.includes(normalizeOwnerName(entry.name)))?.file || null;
     }
 
+    // A successful fixed-file install may still need a disc before Play.
+    // Fixed-only deployments publish a single readiness flag.
+    function fixedFilesReady(state) {
+      return state.fixedReady ?? state.ready;
+    }
+
     async function provision(source, provisionOptions) {
       const request = provisionOptions || {};
       const before = await status();
-      if (before.ready && request.includeOptional !== true) return before;
+      if (fixedFilesReady(before) && request.includeOptional !== true) return before;
       if (!before.configured) throw new Error('This container has no owner-data policy.');
+      if (before.variantRequired) throw new Error('Select a game before provisioning its data.');
       const values = sourceFiles(source);
       for (let index = 0; index < before.files.length; index += 1) {
         const policy = before.files[index];
@@ -2290,14 +2672,16 @@
         request.onProgress?.({ phase: 'uploaded', key: policy.key, index, total: before.files.length, bytes: file.size });
       }
       const after = await status();
-      if (!after.ready) throw new Error('The container rejected one or more required game-data files.');
+      if (!fixedFilesReady(after)) throw new Error('The container rejected one or more required game-data files.');
       return after;
     }
 
     async function load(dataSet, loadOptions) {
       if (!dataSet || typeof dataSet.load !== 'function') throw new Error('A framework owner-data set is required.');
       const request = loadOptions || {};
+      checkLoadSignal(request.signal);
       const state = await status();
+      checkLoadSignal(request.signal);
       if (!state.ready) {
         const error = new Error('The container still needs its required game data.');
         error.code = 'CONTAINER_DATA_REQUIRED';
@@ -2313,28 +2697,8 @@
           error.code = 'OWNER_DATA_MISSING';
           throw error;
         }
-        const response = await fetch(endpoint(`/files/${encodeURIComponent(remote.key)}`), {
-          cache: 'no-store',
-          credentials: 'same-origin'
-        });
-        if (!response.ok) throw new Error(`Downloading ${remote.name} failed with HTTP ${response.status}.`);
-        const total = Number(response.headers.get('content-length')) || 0;
-        let blob;
-        if (response.body && typeof response.body.getReader === 'function') {
-          const reader = response.body.getReader();
-          const chunks = [];
-          let received = 0;
-          while (true) {
-            const part = await reader.read();
-            if (part.done) break;
-            chunks.push(part.value);
-            received += part.value.byteLength;
-            request.onProgress?.({ phase: 'downloading', key: remote.key, received, total });
-          }
-          blob = new Blob(chunks, { type: response.headers.get('content-type') || '' });
-        } else blob = await response.blob();
-        return typeof File === 'function' ? new File([blob], remote.name, { type: blob.type }) :
-          Object.defineProperty(blob, 'name', { value: remote.name });
+        return downloadFile(endpoint(`/files/${encodeURIComponent(remote.key)}`), remote,
+          { phase: 'downloading', key: remote.key }, request);
       }, request);
     }
 
@@ -2351,7 +2715,7 @@
       const provisioning = Array.from(document.querySelectorAll(request.provisioning || '[data-shell-provisioning]'));
       const ready = Array.from(document.querySelectorAll(request.ready || '[data-shell-data-ready]'));
       const token = Array.from(document.querySelectorAll(request.setupToken || '[data-shell-setup-token-field]'));
-      const fixedReady = state.mediaLibrary ? state.fixedReady : state.ready;
+      const fixedReady = fixedFilesReady(state);
       provisioning.forEach(node => { node.hidden = fixedReady; });
       ready.forEach(node => { node.hidden = !state.ready; });
       token.forEach(node => { node.hidden = (fixedReady && !state.mediaLibrary) || !state.setupTokenRequired; });
@@ -2396,13 +2760,20 @@
     let fullscreenResizeFrame = 0;
     let captureFrame = 0;
     let pendingCapture = null;
+    let discardLateCapture = false;
+    let wasCaptured = false;
+    let keyboardGesture = null;
     let trustedIntentEvent = null;
     const pointerIntentGestures = new Map();
     let canvasObserver = null;
+    let runtimeObserver = null;
+    let destroyed = false;
     let engineState = Object.values(ENGINE_STATES).includes(config.engineState) ? config.engineState : ENGINE_STATES.LAUNCHER;
     let preferences = null;
     let controller = null;
     let controllerSelectionChanged = null;
+    let controllerCursor = null;
+    let controllerPoint = null;
     let menuCursor = normalizeMenuCursor(config.menuCursor);
     if (!menuCursor) throw new Error('menuCursor must be native, browser, or none.');
     const menuCursorStates = new Set([
@@ -2417,7 +2788,12 @@
     }
 
     function updateHostCursor(captured) {
-      const hidden = Boolean(captured) ||
+      if (controllerPoint && (captured || menuCursor !== MENU_CURSOR_MODES.BROWSER ||
+          ![ENGINE_STATES.MENU, ENGINE_STATES.GAMEPLAY, ENGINE_STATES.PAUSED, ENGINE_STATES.DEBRIEF].includes(engineState))) {
+        controllerPoint = null;
+        controllerCursor.hidden = true;
+      }
+      const hidden = Boolean(captured || controllerPoint) ||
         (menuCursor !== MENU_CURSOR_MODES.BROWSER && menuCursorStates.has(engineState));
       html.dataset.shellMenuCursor = menuCursor;
       html.dataset.shellHostCursor = hidden ? 'hidden' : 'visible';
@@ -2434,8 +2810,25 @@
       return engineState === ENGINE_STATES.LOADING && readCaptureIntent();
     }
 
+    function releaseOwnedCapture() {
+      if (pendingCapture) discardLateCapture = true;
+      if (inputCaptured()) {
+        try { document.exitPointerLock?.(); } catch (_) {}
+      }
+    }
+
     function publishInputCapture() {
       const captured = inputCaptured();
+      if (captured && discardLateCapture) {
+        // Cancellation can precede Chrome's acknowledgement of the request.
+        pendingCapture = null;
+        discardLateCapture = false;
+        releaseOwnedCapture();
+        return false;
+      }
+      const lost = wasCaptured && !captured;
+      wasCaptured = captured;
+      if (captured) keyboardGesture = null;
       // Promise-based requests settle independently of lock-change events.
       // A native engine can emit an uncaptured change while one is pending.
       if (captured || !pendingCapture?.promise) pendingCapture = null;
@@ -2454,7 +2847,7 @@
       window.dispatchEvent(new CustomEvent('wasm-game-framework-input-capture', {
         detail: Object.freeze({ captured, canvas, state: engineState })
       }));
-      if (!captured && engineState === ENGINE_STATES.GAMEPLAY && typeof config.onCaptureLost === 'function') {
+      if (lost && engineState === ENGINE_STATES.GAMEPLAY && typeof config.onCaptureLost === 'function') {
         config.onCaptureLost({ state: engineState, canvas });
       }
       return captured;
@@ -2462,13 +2855,15 @@
 
     function requestInputCapture(event, requestOptions) {
       const trustedIntent = requestOptions?.trustedIntent === true && trustedIntentEvent === event;
-      if (!canvas || config.pointerLock !== true || (!trustedIntent && !captureDesired()) || inputCaptured() || pendingCapture) return false;
+      if (destroyed || !canvas || config.pointerLock !== true || (!trustedIntent && !captureDesired()) || inputCaptured() || pendingCapture) return false;
       if (typeof config.shouldCapture === 'function' && !config.shouldCapture(event, canvas)) return false;
       if (typeof canvas.requestPointerLock !== 'function') return false;
       // Down/up, native-state publication and the rAF fallback can all arrive
       // before the browser completes the same asynchronous capture request.
       const request = { promise: false };
       pendingCapture = request;
+      discardLateCapture = false;
+      keyboardGesture = null;
       html.dataset.shellCaptureAttempts = String((Number(html.dataset.shellCaptureAttempts) || 0) + 1);
       html.dataset.shellCaptureStatus = 'pending';
       html.dataset.shellCaptureError = '';
@@ -2517,6 +2912,35 @@
       if (owned.includes(event.key)) event.preventDefault();
     }
 
+    function gameSurfaceActive() {
+      return canvas && !canvas.hidden && !runtime?.hidden && !document.hidden &&
+        document.hasFocus?.() !== false && !document.pointerLockElement;
+    }
+
+    function rememberMenuKey(event) {
+      // Observe before native window/canvas handlers can stop propagation.
+      // Enter and Escape can also open submenus. Only a subsequent native
+      // state transition can consume this key, even if it arrives after keyup.
+      if (!event.isTrusted || event.repeat) return;
+      keyboardGesture = null;
+      if (config.pointerLock !== true || !gameSurfaceActive() || event.isComposing ||
+          event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
+          (event.key !== 'Enter' && event.key !== 'Escape') ||
+          (engineState !== ENGINE_STATES.MENU && engineState !== ENGINE_STATES.PAUSED)) return;
+      if (event.target?.isContentEditable ||
+          ![canvas, runtime, body, html].includes(event.target)) return;
+      keyboardGesture = { event, intentBefore: readCaptureIntent(), expires: performance.now() + 500 };
+    }
+
+    function cancelInteractions() {
+      keyboardGesture = null;
+      setControllerCursor(null);
+      clearPointerIntentGestures();
+      if (captureFrame) cancelAnimationFrame(captureFrame);
+      captureFrame = 0;
+      if (pendingCapture) discardLateCapture = true;
+    }
+
     function refreshAuthoritativeState() {
       if (typeof config.readEngineState !== 'function') return engineState;
       const reported = String(config.readEngineState() || '').toLowerCase();
@@ -2546,7 +2970,42 @@
       );
     }
 
+    // Controller-driven absolute pointers share the mouse's fitted content
+    // rectangle. Only draw a cursor for games that rely on the host cursor.
+    // The adapter sends native input separately, without synthetic DOM events.
+    function setControllerCursor(point) {
+      if (destroyed || !point || !runtime || !gameSurfaceActive() ||
+          !Number.isFinite(point.normalizedX) || !Number.isFinite(point.normalizedY) ||
+          canvas.getClientRects?.().length === 0) {
+        if (controllerPoint) {
+          controllerPoint = null;
+          controllerCursor.hidden = true;
+          updateHostCursor(inputCaptured());
+        }
+        return false;
+      }
+      if (!controllerCursor) {
+        controllerCursor = document.createElement('span');
+        controllerCursor.setAttribute('aria-hidden', 'true');
+        controllerCursor.setAttribute('data-shell-controller-cursor', '');
+        runtime.appendChild(controllerCursor);
+      }
+      controllerPoint = {
+        normalizedX: Math.max(0, Math.min(1, point.normalizedX)),
+        normalizedY: Math.max(0, Math.min(1, point.normalizedY))
+      };
+      updateHostCursor(false);
+      if (!controllerPoint) return false;
+      const rect = pointerPosition(0, 0).clientRect;
+      const x = rect.left + Math.min(Math.max(0, rect.width - 1), rect.width * controllerPoint.normalizedX);
+      const y = rect.top + Math.min(Math.max(0, rect.height - 1), rect.height * controllerPoint.normalizedY);
+      controllerCursor.style.transform = `translate(${x}px, ${y}px)`;
+      controllerCursor.hidden = false;
+      return true;
+    }
+
     function publishPointer(event) {
+      setControllerCursor(null);
       if (!canvas) return;
       const captured = inputCaptured();
       if (!captured && menuCursor === MENU_CURSOR_MODES.NONE && menuCursorStates.has(engineState)) return;
@@ -2581,6 +3040,8 @@
     }
 
     function publishPointerButton(event) {
+      setControllerCursor(null);
+      keyboardGesture = null;
       if (!canvas || inputCaptured()) return;
       if (menuCursor === MENU_CURSOR_MODES.NONE && menuCursorStates.has(engineState)) return;
       const point = pointerPosition(event);
@@ -2659,8 +3120,7 @@
     }
 
     function resize() {
-      resizeFrame = 0;
-      if (!canvas) return null;
+      if (destroyed || !canvas) return null;
       const viewport = window.visualViewport;
       const viewWidth = viewport ? viewport.width : window.innerWidth;
       const viewHeight = viewport ? viewport.height : window.innerHeight;
@@ -2703,14 +3163,18 @@
         nativeSynchronized: rect.nativeSynchronized
       };
       if (typeof config.onNativeResizeRequest === 'function') config.onNativeResizeRequest(detail);
+      if (controllerPoint) setControllerCursor(controllerPoint);
       if (typeof config.onResize === 'function') config.onResize(detail);
       window.dispatchEvent(new CustomEvent('wasm-game-framework-resize', { detail }));
       return detail;
     }
 
     function scheduleResize() {
-      if (resizeFrame) return;
-      resizeFrame = requestAnimationFrame(resize);
+      if (destroyed || resizeFrame) return;
+      resizeFrame = requestAnimationFrame(() => {
+        resizeFrame = 0;
+        resize();
+      });
     }
 
     function scheduleFullscreenResize() {
@@ -2721,9 +3185,21 @@
         fullscreenResizeFrame = 0;
         resize();
         samplesRemaining -= 1;
-        if (samplesRemaining > 0) fullscreenResizeFrame = requestAnimationFrame(sampleSettledViewport);
+        if (!destroyed && samplesRemaining > 0) fullscreenResizeFrame = requestAnimationFrame(sampleSettledViewport);
       };
       fullscreenResizeFrame = requestAnimationFrame(sampleSettledViewport);
+    }
+
+    function contextLost(event) {
+      event.preventDefault();
+      cancelInteractions();
+      config.onContextLost?.(event);
+      window.dispatchEvent(new CustomEvent('wasm-game-framework-context-lost'));
+    }
+
+    function contextRestored(event) {
+      config.onContextRestored?.(event);
+      window.dispatchEvent(new CustomEvent('wasm-game-framework-context-restored'));
     }
 
     window.addEventListener('resize', scheduleResize, { passive: true });
@@ -2733,6 +3209,9 @@
     document.addEventListener('pointerlockerror', captureRequestFailed);
     document.addEventListener('keydown', protectCapturedKey, true);
     if (canvas) {
+      window.addEventListener('keydown', rememberMenuKey, true);
+      window.addEventListener('blur', cancelInteractions);
+      document.addEventListener('visibilitychange', cancelInteractions);
       canvas.addEventListener('pointerdown', requestInputCapture);
       canvas.addEventListener('pointermove', publishPointer);
       canvas.addEventListener('pointerdown', publishPointerButton);
@@ -2745,18 +3224,12 @@
       canvas.addEventListener('pointerup', captureAfterInteraction);
       canvas.addEventListener('pointerdown', resumeAudio, { passive: true });
       canvas.addEventListener('keydown', resumeAudio, { passive: true });
-      canvas.addEventListener('webglcontextlost', event => {
-        event.preventDefault();
-        config.onContextLost?.(event);
-        window.dispatchEvent(new CustomEvent('wasm-game-framework-context-lost'));
-      });
-      canvas.addEventListener('webglcontextrestored', event => {
-        config.onContextRestored?.(event);
-        window.dispatchEvent(new CustomEvent('wasm-game-framework-context-restored'));
-      });
+      canvas.addEventListener('webglcontextlost', contextLost);
+      canvas.addEventListener('webglcontextrestored', contextRestored);
     }
     if (runtime && typeof MutationObserver !== 'undefined') {
-      new MutationObserver(scheduleResize).observe(runtime, {
+      runtimeObserver = new MutationObserver(scheduleResize);
+      runtimeObserver.observe(runtime, {
         attributes: true,
         attributeFilter: ['hidden', 'class', 'style']
       });
@@ -2783,7 +3256,7 @@
         const choices = [
           { value: 'disabled', label: 'Disabled' },
           { value: 'auto', label: 'Auto-detect' },
-          ...detail.controllers.map(gamepad => ({ value: gamepad.key, label: gamepad.id }))
+          ...detail.controllers.map(gamepad => ({ value: gamepad.key, label: gamepad.label || gamepad.id }))
         ];
         const values = new Set(choices.map(choice => choice.value));
         if (!values.has(selected) && selected.startsWith('device:')) {
@@ -2803,7 +3276,7 @@
         controllerStatus.textContent = selected === 'disabled'
           ? 'Controller input is disabled.'
           : active
-            ? `${active.id} connected.`
+            ? `${active.label || active.id} connected.`
             : detail.supported
               ? 'Connect a USB or Bluetooth controller, then press any button.'
               : 'This browser does not expose the Gamepad API.';
@@ -2817,6 +3290,7 @@
         selection: preferences?.values().controller || controllerConfig.defaultSelection || 'auto',
         onFrame: detail => config.onControllerFrame?.(detail),
         onChange: detail => {
+          if (detail.activeIndex == null || detail.selection === 'disabled') setControllerCursor(null);
           updateControllerUi(detail);
           config.onControllerChange?.(detail);
         }
@@ -2837,16 +3311,23 @@
       const prior = engineState;
       engineState = value;
       html.dataset.shellEngineState = engineState;
-      const shouldRelease = !captureDesired();
-      if (shouldRelease && inputCaptured()) {
-        try { document.exitPointerLock?.(); } catch (_) {}
-      }
-      if (captureDesired()) {
+      const gesture = prior !== value ? keyboardGesture : null;
+      if (gesture || stateOptions?.capture) keyboardGesture = null;
+      if (!captureDesired()) {
+        releaseOwnedCapture();
+      } else {
+        const keyboardCapture = gesture && performance.now() <= gesture.expires && gameSurfaceActive() &&
+          (value === ENGINE_STATES.GAMEPLAY || !gesture.intentBefore);
         canvas?.focus?.({ preventScroll: true });
         if (stateOptions?.capture === true) requestInputCapture(stateOptions.event);
+        else if (keyboardCapture) requestInputCapture(gesture.event);
       }
       updateHostCursor(inputCaptured());
-      const detail = Object.freeze({ prior, state: engineState, captured: inputCaptured() });
+      const detail = Object.freeze({
+        prior, state: engineState, captured: inputCaptured(),
+        ...(value === ENGINE_STATES.CRASHED && typeof stateOptions?.message === 'string'
+          ? { message: stateOptions.message.slice(0, 512) } : {})
+      });
       config.onEngineStateChange?.(detail);
       window.dispatchEvent(new CustomEvent('wasm-game-framework-engine-state', { detail }));
       return detail;
@@ -2867,6 +3348,7 @@
       inputCaptured,
       requestInputCapture,
       pointerPosition,
+      setControllerCursor,
       engineState: () => engineState,
       setEngineState,
       setMenuCursor(mode) {
@@ -2914,22 +3396,40 @@
         if (runtime) runtime.hidden = !captureDesired();
       },
       showRuntime() {
+        const entering = runtime?.hidden || loading?.hidden === false || launcher?.hidden === false;
         if (launcher) launcher.hidden = true;
         if (loading) loading.hidden = true;
         if (runtime) runtime.hidden = false;
+        // Once the launch form disappears, route the first menu key to the
+        // native canvas. Document-level SDL handlers alone miss adapter input.
+        if (entering && !destroyed && (!document.activeElement || document.activeElement === body ||
+            launcher?.contains?.(document.activeElement) || loading?.contains?.(document.activeElement))) {
+          canvas?.focus?.({ preventScroll: true });
+        }
         scheduleResize();
       },
       destroy() {
+        if (destroyed) return;
+        destroyed = true;
         window.removeEventListener('resize', scheduleResize);
         window.visualViewport?.removeEventListener('resize', scheduleResize);
         document.removeEventListener('fullscreenchange', scheduleFullscreenResize);
         document.removeEventListener('pointerlockchange', publishInputCapture);
         document.removeEventListener('pointerlockerror', captureRequestFailed);
+        cancelInteractions();
+        controllerCursor?.remove();
+        controllerCursor = null;
+        releaseOwnedCapture();
         pendingCapture = null;
         document.removeEventListener('keydown', protectCapturedKey, true);
         controller?.stop();
         if (controllerSelectionChanged) controllerSelect?.removeEventListener('change', controllerSelectionChanged);
         if (canvas) {
+          window.removeEventListener('keydown', rememberMenuKey, true);
+          window.removeEventListener('blur', cancelInteractions);
+          document.removeEventListener('visibilitychange', cancelInteractions);
+          canvas.removeEventListener('webglcontextlost', contextLost);
+          canvas.removeEventListener('webglcontextrestored', contextRestored);
           canvas.removeEventListener('pointerdown', requestInputCapture);
           canvas.removeEventListener('pointerup', captureAfterInteraction);
           canvas.removeEventListener('pointermove', publishPointer);
@@ -2942,8 +3442,8 @@
         }
         if (resizeFrame) cancelAnimationFrame(resizeFrame);
         if (fullscreenResizeFrame) cancelAnimationFrame(fullscreenResizeFrame);
-        if (captureFrame) cancelAnimationFrame(captureFrame);
         canvasObserver?.disconnect();
+        runtimeObserver?.disconnect();
       }
     });
   }

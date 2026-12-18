@@ -5,6 +5,10 @@ game runtime to WASM Game Framework. Follow it for every title and profile.
 Compiling, linking, serving a canvas, or reaching a menu does not by itself
 prove that an adapter is complete.
 
+### Installing games in a shared browser library
+
+Windows 96 offers opt-in installation for verified public prefixes. The launcher still uses the normal per-game worker URL. On the unified host the generated library worker reads only the active release for that scope. Keep private game data on its existing gated API and leave status, setup, login, uploads, saved progress and multiplayer operations live. Never make an entire web root cacheable by pattern. Custom file routes and synchronous reads need explicit coverage in the installer checks in the sibling checkout at `../windows-96/documentation/STEAM_INSTALL_RUNBOOK.md`. Test a second launch with asset downloads blocked before enabling a new title.
+
 ## 1. Keep the boundary clean
 
 The framework owns the document, launcher, loading surface, setup gate,
@@ -330,6 +334,15 @@ At each test size prove:
 
 ## 8. Apply identity and quality at the correct time
 
+The local bootstrap applies `readLaunchPreferences()` only when `wgGame`
+matches the selected variant. Allowed URL values take precedence for this
+launch. Play passes the effective values to the adapter and preserves the
+player's saved launcher choices for untouched fields. Changes in the form
+persist individually, including edits submitted before a change event.
+An ordinary launch without overrides retains the usual full-form save.
+Setting `fullscreen: false` blocks a request even if an older preference
+enabled it.
+
 Sanitize the framework player name for the engine's command/cvar syntax. Apply
 it in initial arguments and again after native configuration files load but
 before the first connection. Configuration execution commonly overwrites the
@@ -342,6 +355,15 @@ renderer settings they claim to change. FPS targets must be measured, not only
 written to a cvar. A profile that changes aspect policy calls
 `context.shell.setDisplay()` or `setDisplayMode()` and immediately resizes the
 native backbuffer.
+
+Pass `getFrameCount: () => completedFrames` to `createQualityController` when
+the engine exposes a cumulative count. Increment it after each native frame
+finishes. Return null while the engine is unavailable, paused or loading. The
+controller measures completions over a time window of at least 500 ms and
+resets the baseline on a counter reset, hidden tab or target change. A
+stationary counter during play reports zero FPS. Without this option the
+controller samples browser animation callbacks, which only indicate browser
+cadence. Label that value separately from engine FPS.
 
 WASD and mouse defaults must be installed after any native config that can
 overwrite them. Do not make vertical mouse look available in games whose
@@ -394,6 +416,15 @@ Use `context.dataClient.load()` with a versioned
 `createOwnerDataSet()`/game-data set and mount only validated entries. The
 container remains the source; IndexedDB is the browser fast path. Once required
 data is ready, the normal launcher contains no setup or storage commentary.
+
+Pass an optional `AbortSignal` as `signal` in the load options for fixed files
+or library media. The client can retry an interrupted file download twice,
+after 250 ms and 750 ms. Progress for that file restarts from zero. The client
+discards incomplete bytes before each attempt. A short response counts as an
+interruption when its size falls below the library descriptor size or the
+uncompressed Content-Length for a fixed file. HTTP errors, failed validation,
+cancellation and progress callback exceptions stop that load. Uploads and
+setup operations never use this retry path.
 
 Put format and title recognition in a downstream `.mjs` validator referenced by
 `wasm-game-data.json`, never in the framework. The same pure module must run in

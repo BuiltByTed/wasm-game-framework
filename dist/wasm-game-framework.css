@@ -215,6 +215,26 @@ html.wasm-game-framework body {
   cursor: default !important;
 }
 
+.wasm-game-framework [data-shell-controller-cursor] {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 10;
+  pointer-events: none;
+  width: 17px;
+  height: 24px;
+  filter: drop-shadow(0 0 1px #000) drop-shadow(1px 1px 0 #000);
+}
+
+.wasm-game-framework [data-shell-controller-cursor]::before {
+  content: "";
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: white;
+  clip-path: polygon(0 0, 100% 66%, 58% 66%, 76% 94%, 56% 100%, 37% 70%, 0 93%);
+}
+
 .wasm-game-framework [data-shell-advanced] {
   margin: 0.9rem 0;
   padding: 0.72rem 0.8rem 0.8rem;

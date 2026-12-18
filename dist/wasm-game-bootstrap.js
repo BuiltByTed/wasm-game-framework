@@ -204,6 +204,14 @@
 
   function setStatus(message, error) {
     const value = String(message || '');
+    if (recovery) {
+      // Some existing adapters report the reason just after the state change.
+      if (error && value && !recovery.message) {
+        recovery.message = value.slice(0, 512);
+        elements.loadingStatus.textContent = recovery.message;
+      }
+      return;
+    }
     elements.status.textContent = error ? '' : value;
     elements.error.textContent = error ? value : '';
     elements.status.hidden = Boolean(error) || !value;
@@ -211,6 +219,7 @@
   }
 
   function setLoading(message, detail, progress) {
+    if (recovery) return;
     if (message !== undefined) elements.loadingStatus.textContent = String(message || '');
     if (detail !== undefined) elements.loadingDetail.textContent = String(detail || '');
     if (progress !== undefined) elements.loadingProgress.value = Math.max(0, Math.min(100, Number(progress) || 0));
@@ -264,9 +273,14 @@
     return Object.freeze({
       framework: WasmGameFramework, shell, dataClient, persistence, config, rootConfig, variant, elements,
       preferences: shell.preferences, setStatus, setLoading, log,
-      setEngineState: (state, options) => shell.setEngineState(state, options),
-      showLauncher: () => shell.showLauncher(), showLoading: () => shell.showLoading(),
-      showRuntime: state => { shell.showRuntime(); if (state) shell.setEngineState(state); }
+      setEngineState: (state, options) => !recovery && shell.setEngineState(state, options),
+      showLauncher: () => !recovery && shell.showLauncher(),
+      showLoading: () => !recovery && shell.showLoading(),
+      showRuntime: state => {
+        if (recovery) return;
+        shell.showRuntime();
+        if (state) shell.setEngineState(state);
+      }
     });
   }
 
@@ -396,6 +410,7 @@
       resizeTransition: config.resizeTransition,
       graphics: config.graphics !== false, identity: config.identity !== false,
       advanced: config.advanced !== false, engineState: 'launcher',
+      onEngineStateChange,
       readEngineState: () => adapter?.readEngineState?.(context()) || shell?.engineState() || 'launcher',
       readCaptureIntent: () => adapter?.readCaptureIntent?.(context()) === true,
       onNativeResizeRequest: detail => adapter?.resize?.(detail, context()),
@@ -440,12 +455,21 @@
 
   elements.chooseDirectory.addEventListener('click', () => elements.directoryInput.click());
   elements.chooseFiles.addEventListener('click', () => elements.fileInput.click());
-  elements.directoryInput.addEventListener('change', () => provision(elements.directoryInput.files).catch(error => setStatus(error.message, true)));
-  elements.fileInput.addEventListener('change', () => provision(elements.fileInput.files).catch(error => setStatus(error.message, true)));
+  function bindFileInput(input, install) {
+    input.addEventListener('change', () => {
+      // Snapshot the live FileList before clearing the chooser so a failed
+      // installation can be retried with the very same file or folder.
+      const files = Array.from(input.files || []);
+      input.value = '';
+      if (files.length) install(files).catch(error => setStatus(error.message, true));
+    });
+  }
+  bindFileInput(elements.directoryInput, provision);
+  bindFileInput(elements.fileInput, provision);
   elements.addMediaDirectory.addEventListener('click', () => elements.mediaDirectory.click());
   elements.addMediaFiles.addEventListener('click', () => elements.mediaFiles.click());
-  elements.mediaDirectory.addEventListener('change', () => provisionMedia(elements.mediaDirectory.files).catch(error => setStatus(error.message, true)));
-  elements.mediaFiles.addEventListener('change', () => provisionMedia(elements.mediaFiles.files).catch(error => setStatus(error.message, true)));
+  bindFileInput(elements.mediaDirectory, provisionMedia);
+  bindFileInput(elements.mediaFiles, provisionMedia);
   elements.mediaEntry.addEventListener('change', () => {
     dataClient.media.status().then(library => {
       const id = dataClient.media.select(elements.mediaEntry.value, library);
@@ -477,22 +501,85 @@
     for (const key of Array.from(url.searchParams.keys())) if (key.startsWith('wg')) url.searchParams.delete(key);
     location.href = url.href;
   });
-  elements.form.addEventListener('submit', event => {
-    event.preventDefault();
-    if (!initialized || elements.play.disabled) return;
-    const preferences = shell.preferences?.save();
-    if (preferences?.fullscreen && !document.fullscreenElement && document.documentElement.requestFullscreen) {
-      document.documentElement.requestFullscreen({ navigationUI: 'hide' }).catch(error => {
-        console.warn('[wasm-game-framework] Fullscreen request was declined:', error);
-      });
-    }
-    shell.showLoading();
-    setLoading(`Starting ${config.title || variant}…`, '', 0);
-    Promise.resolve(adapter.start(context())).catch(error => {
-      log(error?.stack || error);
-      setStatus(error?.message || String(error), true);
-      shell.showLauncher();
+  let starting = false;
+  let reachedRuntime = false;
+  let recovery = null;
+
+  function onEngineStateChange({ state, message }) {
+    if (recovery) return;
+    if (['menu', 'gameplay', 'paused', 'debrief'].includes(state)) reachedRuntime = true;
+    if (state !== 'crashed') return;
+
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.id = 'reload-game';
+    button.textContent = 'Reload game';
+    button.addEventListener('click', () => {
+      if (recovery?.button !== button || button.disabled) return;
+      button.disabled = true;
+      location.reload();
     });
+    recovery = {
+      adapter, button, message: message?.trim(), title: elements.loadingTitle.textContent,
+      retryable: starting && !reachedRuntime
+    };
+    // Disconnect native callbacks before hiding the canvas or leaving the page.
+    adapter = null;
+    persistence?.discard?.();
+    elements.play.disabled = true;
+    // Keep the engine state crashed. showLoading() would transition it back to loading.
+    elements.launcher.hidden = true;
+    elements.runtime.hidden = true;
+    elements.loading.hidden = false;
+    elements.loadingProgress.hidden = true;
+    elements.loadingTitle.textContent = `${config.title || variant} stopped unexpectedly`;
+    elements.loadingStatus.setAttribute('role', 'alert');
+    elements.loadingStatus.textContent = recovery.message || 'The game cannot continue in this session.';
+    elements.loadingDetail.textContent = 'Reload to return to the launcher. Unsaved progress may be lost.';
+    elements.console.before(button);
+    // A held Enter or Space key should not immediately activate the button.
+    elements.loadingTitle.tabIndex = -1;
+    elements.loadingTitle.focus();
+  }
+
+  elements.form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!initialized || starting || recovery || elements.play.disabled || elements.launcher.hidden) return;
+    starting = true;
+    reachedRuntime = false;
+    try {
+      const preferences = shell.preferences?.save();
+      if (config.fullscreen !== false && preferences?.fullscreen &&
+          !document.fullscreenElement && document.documentElement.requestFullscreen) {
+        const declined = error => console.warn('[wasm-game-framework] Fullscreen request was declined:', error);
+        try {
+          document.documentElement.requestFullscreen({ navigationUI: 'hide' })?.catch(declined);
+        } catch (error) { declined(error); }
+      }
+      shell.showLoading();
+      setLoading(`Starting ${config.title || variant}…`, '', 0);
+      // Keep the call inside the submit gesture, including synchronous engines.
+      await adapter.start(context());
+    } catch (error) {
+      log(error?.stack || error);
+      if (recovery) {
+        // An adapter can emit "crashed" while unwinding a failed launch.
+        // Once a native session ran, do not start a second loop in this tab.
+        if (!recovery.retryable) return;
+        adapter = recovery.adapter;
+        recovery.button.remove();
+        elements.loadingTitle.textContent = recovery.title;
+        elements.loadingTitle.removeAttribute('tabindex');
+        elements.loadingStatus.removeAttribute('role');
+        elements.loadingProgress.hidden = false;
+        elements.play.disabled = false;
+        recovery = null;
+      }
+      shell.showLauncher();
+      setStatus(error?.message || String(error), true);
+    } finally {
+      starting = false;
+    }
   });
 
   initialize().catch(error => setStatus(error?.message || String(error), true));

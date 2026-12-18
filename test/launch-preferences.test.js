@@ -42,3 +42,123 @@ test('per-variant preferences migrate legacy storage; URL overrides win before a
     assert.ok(storage.has('wasm-game-preferences:build-family'), 'legacy data is preserved');
   } finally { globalThis.localStorage = previousStorage; globalThis.document = previousDocument; }
 });
+
+const legacyKey = 'wasm-game-preferences:suite';
+const titleKey = legacyKey + '.a';
+const overrides = Object.freeze({
+  playerName: 'Steam', qualityProfile: 'classic', targetFps: 120,
+  dynamicQuality: true, controller: 'auto', fullscreen: false
+});
+const playerValues = Object.freeze({
+  playerName: 'Local', qualityProfile: 'modernized', targetFps: 60,
+  dynamicQuality: false, controller: 'device:player-pad', fullscreen: true
+});
+
+function fixture(t, storage = new Map([[titleKey, JSON.stringify(playerValues)]])) {
+  const saved = globalThis.localStorage;
+  t.after(() => {
+    if (saved === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = saved;
+  });
+  let writes = 0;
+  const state = { storage, changes: [], denyRead: false, denyWrite: false, writes: () => writes };
+  globalThis.localStorage = {
+    getItem(key) {
+      if (state.denyRead) throw new Error('Unavailable');
+      return storage.get(key) ?? null;
+    },
+    setItem(key, value) {
+      if (state.denyWrite) throw new Error('Quota');
+      writes++;
+      storage.set(key, value);
+    }
+  };
+  const field = (options = []) => ({
+    nodeType: 1, value: '', checked: false, options: options.map(value => ({ value: String(value) })),
+    addEventListener(name, fn) { this[name] = fn; },
+    appendChild(option) { this.options.push(option); },
+    ownerDocument: { createElement: () => ({}) }
+  });
+  state.open = launch => createPreferences({
+    namespace: 'suite.a', legacyNamespace: 'suite', overrides: launch,
+    defaults: { ...playerValues, controller: 'disabled' },
+    playerName: field(), qualityProfile: field(['modernized', 'classic']),
+    targetFps: field([30, 60, 120]), dynamicQuality: field(), fullscreen: field(),
+    controller: field(['auto', 'disabled']), onChange: value => state.changes.push(value)
+  });
+  return state;
+}
+
+test('one-launch settings reach every submit and never replace the standalone launcher record', t => {
+  const f = fixture(t);
+  const p = f.open(overrides);
+  assert.deepEqual(p.save(), overrides);
+  assert.deepEqual(p.save(), overrides);
+  assert.deepEqual(f.changes, [overrides, overrides]);
+  assert.equal(f.writes(), 0);
+  const restored = f.open({});
+  assert.deepEqual(restored.values(), playerValues);
+  assert.equal(restored.fields.controller.options.at(-1).value, playerValues.controller);
+  assert.deepEqual(f.open(overrides).values(), overrides);
+});
+
+test('temporary values on a first launch create no persistent entry', t => {
+  const f = fixture(t, new Map());
+  f.open(overrides).save();
+  assert.equal(f.storage.size, 0);
+  const launcher = f.open({});
+  assert.equal(launcher.values().controller, 'disabled');
+  launcher.fields.playerName.value = 'Standalone';
+  launcher.save();
+  assert.equal(JSON.parse(f.storage.get(titleKey)).playerName, 'Standalone');
+});
+
+test('change and submit persist only edited fields, including a deliberate return to the original override', t => {
+  const f = fixture(t);
+  const p = f.open(overrides);
+  p.fields.controller.value = 'disabled';
+  p.fields.controller.change();
+  assert.deepEqual(JSON.parse(f.storage.get(titleKey)), { ...playerValues, controller: 'disabled' });
+  assert.equal(p.load().controller, 'disabled');
+  p.fields.controller.value = 'auto';
+  p.fields.controller.change();
+  p.fields.playerName.value = 'Typed before submit';
+  const current = p.save();
+  assert.deepEqual(current, { ...overrides, playerName: 'Typed before submit' });
+  assert.deepEqual(f.open({}).values(), { ...playerValues, controller: 'auto', playerName: 'Typed before submit' });
+  assert.equal(f.writes(), 3);
+  assert.equal(overrides.controller, 'auto');
+});
+
+test('partial URL edits preserve migrated and concurrently saved fields', t => {
+  const original = JSON.stringify(playerValues);
+  const f = fixture(t, new Map([[legacyKey, original]]));
+  const p = f.open({ targetFps: 120 });
+  p.save();
+  assert.equal(f.storage.has(titleKey), false);
+  p.fields.fullscreen.checked = false;
+  p.fields.fullscreen.change();
+  assert.equal(f.storage.get(legacyKey), original);
+  const first = JSON.parse(f.storage.get(titleKey));
+  assert.deepEqual(first, { ...playerValues, fullscreen: false });
+  f.storage.set(titleKey, JSON.stringify({ ...first, playerName: 'Other tab' }));
+  p.fields.targetFps.value = '30';
+  p.save();
+  assert.deepEqual(f.open({}).values(), { ...first, playerName: 'Other tab', targetFps: 30 });
+});
+
+test('temporary read and write errors retry explicit edits without damaging unrelated settings', t => {
+  const f = fixture(t);
+  const p = f.open(overrides);
+  p.fields.targetFps.value = '30';
+  f.denyRead = true;
+  assert.equal(p.save().targetFps, 30);
+  f.denyRead = false;
+  f.denyWrite = true;
+  assert.equal(p.save().targetFps, 30);
+  assert.equal(f.writes(), 0);
+  f.denyWrite = false;
+  p.save();
+  assert.equal(f.writes(), 1);
+  assert.deepEqual(f.open({}).values(), { ...playerValues, targetFps: 30 });
+});

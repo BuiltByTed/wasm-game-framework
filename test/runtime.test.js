@@ -125,6 +125,15 @@ const shell = framework.configure({
 });
 
 assert.equal(shell.engineState(), 'menu');
+shell.runtime.hidden = true;
+documentTarget.activeElement = documentTarget.body;
+shell.showRuntime();
+assert.equal(canvas.focused, true, 'the first menu key must reach the canvas after launch');
+canvas.focused = false;
+documentTarget.activeElement = node();
+shell.showRuntime();
+assert.equal(canvas.focused, false, 'repeated calls preserve focus on other controls');
+documentTarget.activeElement = documentTarget.body;
 assert.equal(shell.config.menuCursor, 'native', 'menuCursor must default to native for existing manifests');
 assert.equal(documentTarget.documentElement.dataset.shellMenuCursor, 'native');
 assert.equal(documentTarget.documentElement.dataset.shellHostCursor, 'hidden',
@@ -173,6 +182,8 @@ assert.equal(documentTarget.documentElement.dataset.shellHostCursor, 'hidden');
 documentTarget.pointerLockElement = null;
 documentTarget.dispatch('pointerlockchange');
 assert.equal(captureLost, 1, 'losing gameplay capture must call the native menu action once');
+documentTarget.dispatch('pointerlockchange');
+assert.equal(captureLost, 1, 'duplicate unlocked notifications must not toggle the menu twice');
 assert.equal(documentTarget.documentElement.dataset.shellHostCursor, 'visible',
   'an uncaptured gameplay frame exposes the host pointer until native state reports its menu');
 
@@ -436,11 +447,177 @@ assert.equal(documentTarget.documentElement.dataset.shellHostCursor, 'hidden');
 
 noMenuCursorShell.destroy();
 
+function testKeyboardCapture() {
+  let now = 10;
+  const clock = global.performance;
+  global.performance = { now: () => now };
+  const requestLock = canvas.requestPointerLock;
+  const requests = [];
+  const current = framework.configure({
+    launcher: node(), card: node(), loading: node(), runtime: node(), canvas,
+    desktopNotice: false, pointerLock: true, engineState: 'menu',
+    readCaptureIntent: () => captureIntent,
+    shouldCapture: event => { requests.push(event); return true; }
+  });
+  canvas.requestPointerLock = () => {
+    documentTarget.pointerLockElement = canvas;
+    documentTarget.dispatch('pointerlockchange');
+  };
+  function keyDown(key, options) {
+    const event = { key, isTrusted: true, target: canvas, ...options };
+    windowTarget.dispatch('keydown', event);
+    return event;
+  }
+  for (const state of ['menu', 'paused']) {
+    current.setEngineState(state);
+    const event = keyDown('Escape');
+    windowTarget.dispatch('keyup', { key: 'Escape', target: canvas });
+    now += 250; // Build polls after the key has already been released.
+    const before = requests.length;
+    current.setEngineState(state);
+    assert.equal(requests.length, before, 'staying in a submenu must never request capture');
+    current.setEngineState('gameplay');
+    assert.equal(requests.at(-1), event);
+    assert.equal(current.inputCaptured(), true);
+    documentTarget.exitPointerLock();
+    current.setEngineState(state);
+    current.setEngineState('gameplay');
+    assert.equal(requests.length, before + 1, 'each key authorizes at most one transition');
+  }
+
+  current.setEngineState('menu');
+  const enter = keyDown('Enter');
+  captureIntent = true;
+  current.setEngineState('loading');
+  assert.equal(requests.at(-1), enter, 'a new launch intent may capture while loading');
+  current.setEngineState('menu');
+  const before = requests.length;
+  keyDown('Enter');
+  current.setEngineState('loading');
+  assert.equal(requests.length, before, 'a pre-existing loading intent is stale');
+  captureIntent = false;
+
+  for (const reject of [
+    () => keyDown('Enter', { repeat: true }),
+    () => keyDown('Enter', { ctrlKey: true }),
+    () => keyDown('Enter', { isTrusted: false }),
+    () => keyDown('Enter', { target: node() }),
+    () => keyDown('Escape', { isComposing: true }),
+    () => { keyDown('Escape'); now += 501; },
+    () => { keyDown('Enter'); keyDown('ArrowDown'); },
+    () => { keyDown('Enter'); windowTarget.dispatch('blur'); },
+    () => { keyDown('Escape'); documentTarget.dispatch('visibilitychange'); },
+    () => { keyDown('Escape'); current.setEngineState('debrief'); },
+    () => { keyDown('Enter'); canvas.dispatch('pointerdown', { button: 0 }); }
+  ]) {
+    current.setEngineState('paused');
+    reject();
+    current.setEngineState('gameplay');
+    assert.equal(requests.length, before, String(reject));
+  }
+  current.setEngineState('paused');
+  keyDown('Escape');
+  const explicit = { type: 'keyup' };
+  current.setEngineState('gameplay', { capture: true, event: explicit });
+  assert.equal(requests.at(-1), explicit, 'an adapter-supplied gesture takes precedence');
+  assert.equal(requests.length, before + 1);
+  current.destroy();
+  assert.equal(documentTarget.pointerLockElement, null, 'destroy releases its own canvas');
+  canvas.requestPointerLock = requestLock;
+  global.performance = clock;
+}
+
+function testRuntimeTeardown() {
+  const observers = new Set();
+  global.MutationObserver = class {
+    observe(element) { this.element = element; observers.add(element); }
+    disconnect() { observers.delete(this.element); }
+  };
+  let calls = 0;
+  const options = {
+    launcher: node(), card: node(), loading: node(), runtime: node(), canvas,
+    desktopNotice: false, pointerLock: true, engineState: 'menu',
+    onContextLost() { calls++; }, onContextRestored() { calls++; }, onResize() { calls++; }
+  };
+  const first = framework.configure(options);
+  assert.equal(observers.size, 2);
+  documentTarget.dispatch('fullscreenchange');
+  first.resize(); // An immediate resize must not orphan the outstanding frame.
+  canvas.dispatch('pointerup', { button: 0 });
+  first.destroy();
+  assert.equal(observers.size, 0, 'both mutation observers are disconnected');
+  assert.equal(frames.size, 0, 'resize, fullscreen and capture frames are cancelled');
+  assert.equal(windowTarget.listeners.get('keydown').length, 0);
+  assert.equal(windowTarget.listeners.get('blur').length, 0);
+  assert.equal(documentTarget.listeners.get('visibilitychange').length, 0);
+  const second = framework.configure(options);
+  const before = calls;
+  canvas.dispatch('webglcontextlost', { preventDefault() {} });
+  canvas.dispatch('webglcontextrestored');
+  assert.equal(calls, before + 2, 'only the current shell receives context callbacks on a reused canvas');
+  second.destroy();
+  delete global.MutationObserver;
+}
+
+testKeyboardCapture();
+testRuntimeTeardown();
+
+function testControllerCursor() {
+  const runtime = node();
+  const children = [];
+  runtime.appendChild = child => { children.push(child); child.remove = () => children.splice(children.indexOf(child), 1); };
+  const originalRect = canvas.getBoundingClientRect;
+  canvas.getBoundingClientRect = () => ({ left: 50, top: 25, width: 1600, height: 900 });
+  const current = framework.configure({
+    launcher: node(), card: node(), loading: node(), runtime, canvas, desktopNotice: false,
+    engineState: 'menu', menuCursor: 'browser', pointerFit: 'contain', pointerWidth: 640, pointerHeight: 480
+  });
+  assert.equal(children.length, 0, 'no controller cursor until requested');
+  const point = { normalizedX: 0.25, normalizedY: 0.75 };
+  assert.equal(current.setControllerCursor(point), true);
+  const [cursor] = children;
+  assert.equal(cursor['aria-hidden'], 'true');
+  assert.equal(cursor.style.transform, 'translate(550px, 700px)', '4:3 content centered in a 16:9 canvas');
+  assert.equal(documentTarget.documentElement.dataset.shellHostCursor, 'hidden');
+  canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+  current.resize();
+  assert.equal(cursor.style.transform, 'translate(200px, 450px)');
+  current.setControllerCursor({ normalizedX: -1, normalizedY: 2 });
+  assert.equal(cursor.style.transform, 'translate(0px, 599px)');
+  canvas.dispatch('pointermove', { clientX: 120, clientY: 90 });
+  assert.equal(cursor.hidden, true);
+  assert.equal(documentTarget.documentElement.dataset.shellHostCursor, 'visible');
+  current.setControllerCursor(point);
+  windowTarget.dispatch('blur');
+  assert.equal(cursor.hidden, true);
+  current.setControllerCursor(point);
+  current.setMenuCursor('native');
+  assert.equal(cursor.hidden, true);
+  assert.equal(current.setControllerCursor(point), false);
+  current.setMenuCursor('browser');
+  current.setControllerCursor(point);
+  documentTarget.pointerLockElement = canvas;
+  documentTarget.dispatch('pointerlockchange');
+  assert.equal(cursor.hidden, true);
+  assert.equal(current.setControllerCursor(point), false);
+  documentTarget.exitPointerLock();
+  current.setControllerCursor(point);
+  assert.equal(children.length, 1);
+  current.destroy();
+  assert.equal(children.length, 0);
+  assert.equal(current.setControllerCursor(point), false);
+  canvas.getBoundingClientRect = originalRect;
+}
+
+testControllerCursor();
+
 async function testPendingCapture() {
   documentTarget.pointerLockElement = null;
+  let losses = 0;
   const asyncShell = framework.configure({
     launcher: node(), card: node(), loading: node(), runtime: node(), canvas,
-    desktopNotice: false, pointerLock: true, engineState: 'menu'
+    desktopNotice: false, pointerLock: true, engineState: 'menu',
+    onCaptureLost() { losses++; }
   });
   asyncShell.setEngineState('gameplay');
   const requests = [];
@@ -458,6 +635,7 @@ async function testPendingCapture() {
     visibility: null, focused: null, activation: null
   });
   documentTarget.dispatch('pointerlockchange');
+  assert.equal(losses, 0, 'an unlocked event before the first lock is not a capture loss');
   assert.equal(asyncShell.requestInputCapture(), false);
   assert.equal(requests.length, 1, 'a false lock-change event must not clear a pending Promise');
   requests[0].reject(new Error('WrongDocumentError'));
@@ -483,6 +661,16 @@ async function testPendingCapture() {
   assert.equal(requests.length, 3, 'late settlement of the old request cannot clear a newer request');
   requests[2].reject(new Error('NotAllowedError'));
   await Promise.resolve();
+
+  assert.equal(asyncShell.requestInputCapture(), true);
+  asyncShell.setEngineState('paused');
+  requests[3].resolve();
+  await Promise.resolve();
+  documentTarget.pointerLockElement = canvas;
+  documentTarget.dispatch('pointerlockchange');
+  assert.equal(asyncShell.inputCaptured(), false, 'a late pointer lock must not capture a cancelled menu');
+  assert.equal(losses, 1, 'a discarded late request cannot trigger a phantom loss');
+  asyncShell.setEngineState('gameplay');
 
   let legacyRequests = 0;
   canvas.requestPointerLock = () => { legacyRequests += 1; };

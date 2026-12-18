@@ -320,6 +320,35 @@ assert.doesNotMatch(sharedCss, /max-width:[^}]+desktop-notice/s, 'a narrow deskt
   assert.ok(writes.some(event => event[0] === 'open' && event[1] === '/id1/pak0.pak'));
   assert.ok(writes.some(event => event[0] === 'ftruncate' && event[1] === 7 && event[2] === pak.size));
 
+  let allocated;
+  let copyFailure = 'throw';
+  let closed = false;
+  const retryFs = {
+    mkdirTree() {},
+    stat() { if (!allocated) throw new Error('missing'); return { size: allocated.length }; },
+    open() { closed = false; return { fd: 12 }; },
+    ftruncate(fd, size) { allocated = new Uint8Array(size); },
+    write(stream, bytes, offset, length, position) {
+      if (copyFailure === 'throw') throw new Error('out of space');
+      if (copyFailure === 'stall') return 0;
+      const count = Math.min(3, length);
+      allocated.set(bytes.subarray(offset, offset + count), position);
+      return count;
+    },
+    close() { closed = true; },
+    unlink() { assert.equal(closed, true); allocated = null; },
+    chmod() {}
+  };
+  const copy = () => mountOwnerFiles(retryFs, dataSet, { mode: 'memfs' });
+  await assert.rejects(copy(), /out of space/);
+  assert.equal(allocated, null, 'a failed preallocated copy must not be reused on retry');
+  copyFailure = 'stall';
+  await assert.rejects(copy(), /write/i);
+  assert.equal(allocated, null);
+  copyFailure = null;
+  await copy();
+  assert.equal(new TextDecoder().decode(allocated), 'PACKowner-data', 'short writes must resume at the right offset');
+
   const arrayWrites = [];
   const arrayFs = {
     mkdirTree(path) { arrayWrites.push(['mkdir', path]); },

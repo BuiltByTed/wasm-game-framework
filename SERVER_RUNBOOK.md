@@ -320,6 +320,22 @@ Use a separate locked endpoint per public game path; suites still work at `/`
 when no base path is configured. Native supervisors must also enforce the
 deployment variant for wake requests, not just the static data service.
 
+The static server computes a shell revision from the rendered document, shared
+scripts and CSS, game manifest, local adapter scripts, locked variant and media
+selection. A change to those bytes updates the worker even when the framework
+version stays fixed. The worker tries the network first and only writes verified
+responses into its own revision. A failed request can fall back only to that
+revision in the same scope. Keep `/service-worker.js` revalidatable and serve
+the public shell with `Cache-Control: no-cache`. The worker skips responses
+marked `no-store`, partial responses and redirects.
+
+Custom HTTP hosts can use the same behavior with
+`await createSiteServiceWorkerSource({ version, siteRoot, shellRoot, basePath, variant, media })`
+from `server/pwa.js`. Supply the directories actually serving the game and
+shared shell. A host assembling its own document can pass a deployment
+`revision` to `createServiceWorkerSource({ version, basePath, revision })`.
+Omitting that revision retains the original version-based cache name.
+
 This does not automatically repair a downstream adapter's root-relative fetches,
 workers or WebSockets. Use the browser public-URL helper described in the adapter
 runbook and test actual engine assets through the proxy. Never rewrite native

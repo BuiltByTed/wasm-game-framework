@@ -157,6 +157,54 @@ async function tick(milliseconds = 8) {
     'simultaneous restore calls must share one populate operation');
   await concurrentMount.destroy();
 
+  // Advance IDBFS explicitly so writes and teardown occur mid-sync.
+  const pending = [];
+  const deferredFs = fakeFs().FS;
+  deferredFs.syncfs = (populate, complete) => pending.push({ populate, complete });
+  async function nextSync(populate) {
+    await Promise.resolve();
+    const next = pending.shift();
+    assert.equal(next?.populate, populate);
+    return next.complete;
+  }
+  const lifecycle = new Events();
+  const deferredOptions = {
+    FS: deferredFs, intervalMs: 0, debounceMs: 10000, requestDurability: false,
+    visibilityTarget: lifecycle, pageTarget: lifecycle
+  };
+  const deferred = createPersistentFs(deferredOptions);
+  const restoring = deferred.initialize();
+  (await nextSync(true))();
+  await restoring;
+  deferred.markDirty();
+  const firstSave = deferred.save();
+  const finishFirst = await nextSync(false);
+  deferred.markDirty();
+  finishFirst();
+  await firstSave;
+  assert.equal(deferred.status().dirty, true, 'a write during a save still needs to be flushed');
+  const secondSave = deferred.save();
+  (await nextSync(false))();
+  await secondSave;
+  assert.equal(deferred.status().dirty, false);
+  const finalSave = deferred.destroy();
+  (await nextSync(false))();
+  await finalSave;
+
+  const interrupted = createPersistenceManager(deferredOptions);
+  const attaching = interrupted.attach(deferredFs);
+  const finishRestore = await nextSync(true);
+  await interrupted.destroy();
+  finishRestore();
+  await assert.rejects(attaching, /destroyed/);
+  assert.equal(interrupted.status().attached, 0, 'a stale restore must not reattach after teardown');
+  for (const listeners of lifecycle.listeners.values()) assert.equal(listeners.length, 0);
+  assert.equal(pending.length, 0, 'an interrupted restore must not write back');
+  const fresh = fakeFs();
+  await interrupted.attach(fresh.FS);
+  assert.equal(interrupted.status().attached, 1, 'a failed runtime can restart with a fresh FS');
+  await interrupted.destroy();
+
   const retry = fakeFs({ syncFailures: 1 });
   const retryMount = createPersistentFs({
     FS: retry.FS, root: '/persist/retry', intervalMs: 0,
@@ -166,6 +214,46 @@ async function tick(milliseconds = 8) {
   assert.equal(retryMount.status().initialized, false);
   assert.equal(await retryMount.initialize(), true, 'a failed browser restore must be retryable');
   await retryMount.destroy();
+
+  // A rejected populate leaves IDBFS mounted. Both optimized DOSBox
+  // loaders throw ErrnoError(10) with no message when Play retries.
+  const previous = fakeFs({ syncFailures: 1 });
+  const options = { root: '/save/dosbox', autoSave: false, intervalMs: 0, requestDurability: false };
+  const busy = { errno: 10 };
+  let mounted;
+  previous.FS.mount = (type, _, mountpoint) => {
+    if (mounted) throw busy;
+    mounted = { type, mountpoint };
+  };
+  previous.FS.lookupPath = (path, flags) => {
+    assert.equal(path, options.root);
+    assert.deepEqual(flags, { follow_mount: false });
+    return { node: { mounted } };
+  };
+  const retryManager = createPersistenceManager(options);
+  await assert.rejects(retryManager.attach(previous.FS), /fixture sync failure/);
+  assert.equal(retryManager.status().attached, 0);
+  await retryManager.attach(previous.FS);
+  assert.equal(retryManager.status().attached, 1);
+  assert.deepEqual(previous.calls.filter(call => call[0] === 'syncfs'), [['syncfs', true], ['syncfs', true]],
+    'retry must restore again without an intermediate write');
+  retryManager.discard();
+  for (const other of [{ ...mounted, type: {} }, { ...mounted, mountpoint: '/save/other' }, null]) {
+    const FS = { ...previous.FS, mount() { throw busy; }, lookupPath: () => ({ node: { mounted: other } }) };
+    await assert.rejects(retryManager.attach(FS), error => error === busy);
+  }
+  for (const lookupPath of [undefined, () => { throw new Error('missing mount'); }]) {
+    await assert.rejects(retryManager.attach({ ...previous.FS, lookupPath }), error => error === busy);
+  }
+  const otherError = { errno: 29 };
+  await assert.rejects(retryManager.attach({ ...previous.FS, mount() { throw otherError; } }),
+    error => error === otherError);
+  assert.equal(previous.calls.filter(call => call[0] === 'syncfs').length, 2,
+    'an unknown mount must never be populated or flushed');
+  const legacyBusy = fakeFs();
+  legacyBusy.FS.mount = () => { throw new Error('already mounted'); };
+  await retryManager.attach(legacyBusy.FS);
+  retryManager.discard();
 
   console.log('save, config, keybinding, lifecycle flush, legacy FS, and unsupported persistence contracts passed');
 })().catch(error => {
